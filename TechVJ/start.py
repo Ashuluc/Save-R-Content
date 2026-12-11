@@ -126,7 +126,7 @@ async def send_cancel(client: Client, message: Message):
     )
 
 
-@Client.on_message(filters.text & filters.private)
+@Client.on_message(filters.text)
 async def save(client: Client, message: Message):
     if not message.from_user or not message.text:
         return
