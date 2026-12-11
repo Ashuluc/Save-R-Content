@@ -3,6 +3,7 @@
 # Ask Doubt on telegram @KingVJ01
 
 import os
+import time
 import asyncio
 import pyrogram
 from pyrogram import Client, filters, enums
@@ -41,43 +42,37 @@ def _safe_remove(path: str | None):
             pass
 
 
-async def downstatus(client, statusfile, message, chat):
-    while not os.path.exists(statusfile):
-        await asyncio.sleep(3)
-
-    while os.path.exists(statusfile):
-        try:
-            with open(statusfile, "r", encoding="utf-8") as downread:
-                txt = downread.read()
-            await client.edit_message_text(chat, message.id, f"**Downloaded:** **{txt}**")
-            await asyncio.sleep(10)
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            await asyncio.sleep(5)
+def _human_size(num_bytes: int) -> str:
+    size = float(max(num_bytes, 0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{size:.1f} TB"
 
 
-async def upstatus(client, statusfile, message, chat):
-    while not os.path.exists(statusfile):
-        await asyncio.sleep(3)
-
-    while os.path.exists(statusfile):
-        try:
-            with open(statusfile, "r", encoding="utf-8") as upread:
-                txt = upread.read()
-            await client.edit_message_text(chat, message.id, f"**Uploaded:** **{txt}**")
-            await asyncio.sleep(10)
-        except asyncio.CancelledError:
-            break
-        except Exception:
-            await asyncio.sleep(5)
-
-
-def progress(current, total, message, type):
-    if not total:
+async def progress(current: int, total: int, status_msg: Message, stage: str, state: dict):
+    if not total or total <= 0:
         return
-    with open(f"{message.id}{type}status.txt", "w", encoding="utf-8") as fileup:
-        fileup.write(f"{current * 100 / total:.1f}%")
+    pct = round((current * 100.0) / total, 1)
+    now = time.monotonic()
+    last_time = state.get("last_time", 0.0)
+    last_pct = state.get("last_pct", -1.0)
+
+    is_done = current >= total
+    if not is_done and ((now - last_time) < 3.0 or pct == last_pct):
+        return
+
+    state["last_time"] = now
+    state["last_pct"] = pct
+    text = (
+        f"**{stage}:** `{pct:.1f}%`\n"
+        f"**Size:** `{_human_size(current)}` / `{_human_size(total)}`"
+    )
+    try:
+        await status_msg.edit_text(text)
+    except Exception:
+        pass
 
 
 @Client.on_message(filters.command(["start"]))
@@ -126,7 +121,7 @@ async def send_cancel(client: Client, message: Message):
     )
 
 
-@Client.on_message(filters.text)
+@Client.on_message(filters.text & filters.private)
 async def save(client: Client, message: Message):
     if not message.from_user or not message.text:
         return
@@ -324,22 +319,19 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                 )
         return
 
-    down_status_file = f"{message.id}downstatus.txt"
-    up_status_file = f"{message.id}upstatus.txt"
     file = None
     ph_path = None
-    down_task = None
-    up_task = None
     smsg = None
+    dl_state = {"last_time": 0.0, "last_pct": -1.0}
+    ul_state = {"last_time": 0.0, "last_pct": -1.0}
 
     try:
         smsg = await client.send_message(
-            message.chat.id, "**Downloading**", reply_to_message_id=message.id
+            message.chat.id, "**Downloading:** `0.0%`", reply_to_message_id=message.id
         )
-        down_task = asyncio.create_task(downstatus(client, down_status_file, smsg, chat))
         try:
             file = await acc.download_media(
-                msg, progress=progress, progress_args=[message, "down"]
+                msg, progress=progress, progress_args=(smsg, "Downloading", dl_state)
             )
         except Exception as e:
             if ERROR_MESSAGE is True:
@@ -350,15 +342,15 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     parse_mode=enums.ParseMode.HTML,
                 )
             return
-        finally:
-            _safe_remove(down_status_file)
-            if down_task:
-                down_task.cancel()
 
         if not file or batch_temp.IS_BATCH.get(user_id):
             return
 
-        up_task = asyncio.create_task(upstatus(client, up_status_file, smsg, chat))
+        try:
+            await smsg.edit_text("**Uploading:** `0.0%`")
+        except Exception:
+            pass
+
         caption = msg.caption if msg.caption else None
 
         if msg_type == "Document":
@@ -376,7 +368,7 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=message.id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
-                    progress_args=[message, "up"],
+                    progress_args=(smsg, "Uploading", ul_state),
                 )
             except Exception as e:
                 if ERROR_MESSAGE is True:
@@ -405,7 +397,7 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=message.id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
-                    progress_args=[message, "up"],
+                    progress_args=(smsg, "Uploading", ul_state),
                 )
             except Exception as e:
                 if ERROR_MESSAGE is True:
@@ -460,7 +452,7 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=message.id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
-                    progress_args=[message, "up"],
+                    progress_args=(smsg, "Uploading", ul_state),
                 )
             except Exception as e:
                 if ERROR_MESSAGE is True:
@@ -486,7 +478,7 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=message.id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
-                    progress_args=[message, "up"],
+                    progress_args=(smsg, "Uploading", ul_state),
                 )
             except Exception as e:
                 if ERROR_MESSAGE is True:
@@ -515,13 +507,8 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                         parse_mode=enums.ParseMode.HTML,
                     )
     finally:
-        _safe_remove(down_status_file)
-        _safe_remove(up_status_file)
         _safe_remove(file)
         _safe_remove(ph_path)
-        for task in (down_task, up_task):
-            if task and not task.done():
-                task.cancel()
         if smsg:
             try:
                 await client.delete_messages(message.chat.id, [smsg.id])
