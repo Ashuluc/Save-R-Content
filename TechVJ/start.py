@@ -330,15 +330,8 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
     if not msg_type:
         return
 
-    if CHANNEL_ID:
-        try:
-            chat = int(CHANNEL_ID)
-        except ValueError:
-            chat = message.chat.id
-    else:
-        chat = message.chat.id
-
-    reply_id = message.id if chat == message.chat.id else None
+    chat = message.chat.id
+    reply_id = message.id
 
     if batch_temp.IS_BATCH.get(user_id):
         return
@@ -399,7 +392,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
             pass
 
         caption = html.escape(msg.caption) if msg.caption else None
-        uploaded_ok = False
 
         if msg_type == "Document":
             try:
@@ -418,7 +410,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_document error] {e}")
                 if ERROR_MESSAGE is True:
@@ -449,7 +440,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_video error] {e}")
                 if ERROR_MESSAGE is True:
@@ -469,7 +459,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_animation error] {e}")
                 if ERROR_MESSAGE is True:
@@ -487,7 +476,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     file,
                     reply_to_message_id=reply_id,
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_sticker error] {e}")
                 if ERROR_MESSAGE is True:
@@ -509,7 +497,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_voice error] {e}")
                 if ERROR_MESSAGE is True:
@@ -537,7 +524,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_audio error] {e}")
                 if ERROR_MESSAGE is True:
@@ -557,7 +543,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                 )
-                uploaded_ok = True
             except Exception as e:
                 print(f"[send_photo error] {e}")
                 if ERROR_MESSAGE is True:
@@ -567,13 +552,6 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
-
-        if uploaded_ok and chat != message.chat.id:
-            await client.send_message(
-                message.chat.id,
-                "**Uploaded to configured channel.**",
-                reply_to_message_id=message.id,
-            )
     finally:
         _safe_remove(file)
         _safe_remove(ph_path)
