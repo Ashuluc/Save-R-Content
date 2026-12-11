@@ -3,6 +3,7 @@
 # Ask Doubt on telegram @KingVJ01
 
 import os
+import html
 import time
 import asyncio
 import pyrogram
@@ -51,26 +52,63 @@ def _human_size(num_bytes: int) -> str:
     return f"{size:.1f} TB"
 
 
+def _human_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds == float("inf"):
+        return "0s"
+    secs = int(seconds)
+    mins, sec = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins}m {sec}s"
+    if mins > 0:
+        return f"{mins}m {sec}s"
+    return f"{sec}s"
+
+
+def _make_bar(pct: float, length: int = 10) -> str:
+    filled = max(0, min(length, int((pct / 100.0) * length)))
+    return "■" * filled + "□" * (length - filled)
+
+
 async def progress(current: int, total: int, status_msg: Message, stage: str, state: dict):
     if not total or total <= 0:
         return
-    pct = round((current * 100.0) / total, 1)
+
     now = time.monotonic()
-    last_time = state.get("last_time", 0.0)
-    last_pct = state.get("last_pct", -1.0)
+    pct = min(100.0, max(0.0, (current * 100.0) / total))
+
+    last_time = state.get("last_time")
+    last_bytes = state.get("last_bytes", 0)
+    speed = state.get("speed", 0.0)
+
+    if last_time is not None and (now - last_time) > 0:
+        delta_bytes = max(0, current - last_bytes)
+        inst_speed = delta_bytes / (now - last_time)
+        speed = inst_speed if speed == 0.0 else (0.7 * speed + 0.3 * inst_speed)
+        state["speed"] = speed
+
+    remaining_bytes = max(0, total - current)
+    eta_text = _human_eta(remaining_bytes / speed) if speed > 1 else "calculating..."
+    speed_text = f"{_human_size(int(speed))}/s" if speed > 0 else "0 B/s"
 
     is_done = current >= total
-    if not is_done and ((now - last_time) < 3.0 or pct == last_pct):
+    if not is_done and last_time is not None and (now - last_time) < 2.5:
         return
 
     state["last_time"] = now
-    state["last_pct"] = pct
+    state["last_bytes"] = current
+
+    bar = _make_bar(pct)
     text = (
-        f"**{stage}:** `{pct:.1f}%`\n"
-        f"**Size:** `{_human_size(current)}` / `{_human_size(total)}`"
+        f"**{stage}**\n"
+        f"`[{bar}]` **{pct:.1f}%**\n"
+        f"**Done:** `{_human_size(current)}` / `{_human_size(total)}`\n"
+        f"**Speed:** `{speed_text}` | **ETA:** `{eta_text}`"
     )
     try:
         await status_msg.edit_text(text)
+    except FloodWait as fw:
+        await asyncio.sleep(fw.value + 1)
     except Exception:
         pass
 
@@ -121,7 +159,7 @@ async def send_cancel(client: Client, message: Message):
     )
 
 
-@Client.on_message(filters.text & filters.private)
+@Client.on_message(filters.text)
 async def save(client: Client, message: Message):
     if not message.from_user or not message.text:
         return
@@ -222,6 +260,7 @@ async def save(client: Client, message: Message):
                     try:
                         await handle_private(client, acc, message, chatid, msgid)
                     except Exception as e:
+                        print(f"[handle_private /c/ error] {e}")
                         if ERROR_MESSAGE is True:
                             await client.send_message(
                                 message.chat.id, f"Error: {e}", reply_to_message_id=message.id
@@ -234,6 +273,7 @@ async def save(client: Client, message: Message):
                     try:
                         await handle_private(client, acc, message, username, msgid)
                     except Exception as e:
+                        print(f"[handle_private /b/ error] {e}")
                         if ERROR_MESSAGE is True:
                             await client.send_message(
                                 message.chat.id, f"Error: {e}", reply_to_message_id=message.id
@@ -260,6 +300,7 @@ async def save(client: Client, message: Message):
                         try:
                             await handle_private(client, acc, message, username, msgid)
                         except Exception as e:
+                            print(f"[public fallback error] {e}")
                             if ERROR_MESSAGE is True:
                                 await client.send_message(
                                     message.chat.id,
@@ -297,23 +338,26 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
     else:
         chat = message.chat.id
 
+    reply_id = message.id if chat == message.chat.id else None
+
     if batch_temp.IS_BATCH.get(user_id):
         return
 
     if msg_type == "Text":
         try:
+            safe_text = html.escape(msg.text or "")
             await client.send_message(
                 chat,
-                msg.text,
-                entities=msg.entities,
-                reply_to_message_id=message.id,
+                safe_text,
+                reply_to_message_id=reply_id,
                 parse_mode=enums.ParseMode.HTML,
             )
         except Exception as e:
+            print(f"[send text error] {e}")
             if ERROR_MESSAGE is True:
                 await client.send_message(
                     message.chat.id,
-                    f"Error: {e}",
+                    f"Error: {html.escape(str(e))}",
                     reply_to_message_id=message.id,
                     parse_mode=enums.ParseMode.HTML,
                 )
@@ -322,22 +366,25 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
     file = None
     ph_path = None
     smsg = None
-    dl_state = {"last_time": 0.0, "last_pct": -1.0}
-    ul_state = {"last_time": 0.0, "last_pct": -1.0}
+    dl_state = {"last_time": None, "last_bytes": 0, "speed": 0.0}
+    ul_state = {"last_time": None, "last_bytes": 0, "speed": 0.0}
 
     try:
         smsg = await client.send_message(
-            message.chat.id, "**Downloading:** `0.0%`", reply_to_message_id=message.id
+            message.chat.id,
+            "**Downloading**\n`[□□□□□□□□□□]` **0.0%**",
+            reply_to_message_id=message.id,
         )
         try:
             file = await acc.download_media(
                 msg, progress=progress, progress_args=(smsg, "Downloading", dl_state)
             )
         except Exception as e:
+            print(f"[download_media error] {e}")
             if ERROR_MESSAGE is True:
                 await client.send_message(
                     message.chat.id,
-                    f"Error: {e}",
+                    f"Download Error: {html.escape(str(e))}",
                     reply_to_message_id=message.id,
                     parse_mode=enums.ParseMode.HTML,
                 )
@@ -347,11 +394,12 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
             return
 
         try:
-            await smsg.edit_text("**Uploading:** `0.0%`")
+            await smsg.edit_text("**Uploading**\n`[□□□□□□□□□□]` **0.0%**")
         except Exception:
             pass
 
-        caption = msg.caption if msg.caption else None
+        caption = html.escape(msg.caption) if msg.caption else None
+        uploaded_ok = False
 
         if msg_type == "Document":
             try:
@@ -365,16 +413,18 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     file,
                     thumb=ph_path,
                     caption=caption,
-                    reply_to_message_id=message.id,
+                    reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_document error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
@@ -394,16 +444,18 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     height=msg.video.height,
                     thumb=ph_path,
                     caption=caption,
-                    reply_to_message_id=message.id,
+                    reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_video error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
@@ -413,14 +465,17 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                 await client.send_animation(
                     chat,
                     file,
-                    reply_to_message_id=message.id,
+                    caption=caption,
+                    reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_animation error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
@@ -430,14 +485,15 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                 await client.send_sticker(
                     chat,
                     file,
-                    reply_to_message_id=message.id,
-                    parse_mode=enums.ParseMode.HTML,
+                    reply_to_message_id=reply_id,
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_sticker error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
@@ -448,17 +504,18 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     chat,
                     file,
                     caption=caption,
-                    caption_entities=msg.caption_entities,
-                    reply_to_message_id=message.id,
+                    reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_voice error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
@@ -475,16 +532,18 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     file,
                     thumb=ph_path,
                     caption=caption,
-                    reply_to_message_id=message.id,
+                    reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_audio error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
@@ -495,17 +554,26 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     chat,
                     file,
                     caption=caption,
-                    reply_to_message_id=message.id,
+                    reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                 )
+                uploaded_ok = True
             except Exception as e:
+                print(f"[send_photo error] {e}")
                 if ERROR_MESSAGE is True:
                     await client.send_message(
                         message.chat.id,
-                        f"Error: {e}",
+                        f"Upload Error: {html.escape(str(e))}",
                         reply_to_message_id=message.id,
                         parse_mode=enums.ParseMode.HTML,
                     )
+
+        if uploaded_ok and chat != message.chat.id:
+            await client.send_message(
+                message.chat.id,
+                "**Uploaded to configured channel.**",
+                reply_to_message_id=message.id,
+            )
     finally:
         _safe_remove(file)
         _safe_remove(ph_path)
