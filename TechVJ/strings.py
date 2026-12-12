@@ -11,9 +11,18 @@ HELP_TXT = """**🌟 Help Menu**
 
 **__FOR PRIVATE CHATS__**
 
-__First send invite link of the chat (unnecessary if the account of string session is already a member of the chat), then send post/s link.__
+__First send invite link of the chat (unnecessary if the account of string session already member of the chat), then send post/s link.__
 
 **__FOR BOT CHATS__**
 
 __Send link with '/b/', bot's username and message id:__
+https://t.me/b/botusername/4321
+
+**__MULTI POSTS__**
+
+__Send post link with range "from - to":__
+https://t.me/xxxx/1001-1010
+https://t.me/c/xxxx/101 - 120
+
+__Note that spaces around the dash don't matter.__"""
 
