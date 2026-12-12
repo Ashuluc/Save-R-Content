@@ -1,4 +1,3 @@
-
 <p align="center">
   <img src="https://i.ibb.co/dJ0gpJf1/photo-2025-06-16-12-07-05-7516517596376596504.jpg" alt="VJ Save Restricted Bot Logo">
 </p>
@@ -7,7 +6,7 @@
 </h1>
 
 
-*A Telegram Bot, Which Can Send You Restricted Content By It's Post Link With <b>Login Feature.</b>*
+*A Telegram Bot, Which Can Send You Accessible Content By Its Post Link With <b>Login Feature, Subscription Access, Admin Panel &amp; Log Channel.</b>*
 
 *Added **TG Account Protection** Security To Prevent Account From Ban Issue, Not Totally But Now TG Account Ban Chance Is Low.*
 
@@ -17,29 +16,52 @@
 
 ---
 
+## Features &amp; Behavior
+
+- **Direct Chat Delivery:** Uploads/sends processed items directly in the chat or group where the link was sent (with live download/upload progress bar, speed, and ETA).
+- **Subscription Gating:** Regular users require an active subscription in MongoDB; admins have unlimited access.
+- **Admin Management &amp; Broadcast:** Admins can manage subscriptions, promote/demote database admins, check active users/stats, and broadcast messages.
+- **Event Logging:** Key bot events, subscription changes, admin promotions, broadcast summaries, and errors can be sent to a dedicated log channel.
+
+---
+
 ## Variables
 
-- `LOGIN_SYSTEM` : Set True or False As per your need.
-- `STRING_SESSION` : Your Tg Account Session String, if login is False then this variable is compulsory to fill. ( ⚠️ Warning - Give string session on deploy website environment variable, don't give in repo )
-- `API_HASH` : Your API Hash From [Telegram Website](https://my.telegram.org) Watch [Video Tutorial](https://youtu.be/LDtgwpI-N7M)
-- `API_ID` : Your API ID From [Telegram Website](https://my.telegram.org) Watch [Video Tutorial](https://youtu.be/LDtgwpI-N7M)
-- `BOT_TOKEN` : Your Bot Token From [BotFather](https://telegram.me/BotFather) ( ⚠️ Warning - Give Bot Token on deploy website environment variable, don't give in repo )
-- `ADMINS` : Your Admin Id For Broadcasting Message
-- `CHANNEL_ID` : Your Channel Id On Which Bot Upload Downloaded Content. ( And Make Your Bot Admin In This Channel With Full Rights )
-- `DB_URI` : Your Mongodb Database Url From [Mongodb](https://mongodb.com) Watch [Video Tutorial](https://youtu.be/DAHRmFdw99o) ( ⚠️ Warning - Give Db Url on deploy website environment variable, don't give in repo )
-- `WAITING_TIME` : Increase Time To Avoid Spamming, Floodwait and Tg Account Ban Issue.
-- `ERROR_MESSAGE` : Set True Or False, If You Want Error Message Then True Else False.
+- `LOGIN_SYSTEM` : Set `True` or `False` as per your need.
+- `STRING_SESSION` : Your TG account session string; required if `LOGIN_SYSTEM` is `False`. ( ⚠️ Warning - Set `STRING_SESSION` in your deployment environment variables, not in the repo )
+- `API_HASH` : Your API Hash from [Telegram Website](https://my.telegram.org) — Watch [Video Tutorial](https://youtu.be/LDtgwpI-N7M)
+- `API_ID` : Your API ID from [Telegram Website](https://my.telegram.org) — Watch [Video Tutorial](https://youtu.be/LDtgwpI-N7M)
+- `BOT_TOKEN` : Your Bot Token from [BotFather](https://telegram.me/BotFather) ( ⚠️ Warning - Set `BOT_TOKEN` in your deployment environment variables, not in the repo )
+- `ADMINS` : Admin user ID(s) for unlimited access, subscriptions, admin management, and broadcasting (single ID or space/comma-separated IDs).
+- `LOG_CHANNEL` : Log channel ID (e.g., `-1001234567890`) where bot logs and errors are saved; set to `0` to disable. Make your bot an admin in this channel.
+- `ACTIVE_USER_DAYS` : Number of days used to calculate active users in `/admin` (default: `7`).
+- `CHANNEL_ID` : Optional channel ID variable kept for compatibility; the link handler sends results directly to the chat where the link was posted.
+- `DB_URI` : Your MongoDB database URL from [MongoDB](https://mongodb.com) — Watch [Video Tutorial](https://youtu.be/DAHRmFdw99o) ( ⚠️ Warning - Set `DB_URI` in your deployment environment variables, not in the repo )
+- `DB_NAME` : MongoDB database name (default: `vjsavecontentbot`).
+- `WAITING_TIME` : Delay in seconds between batch items to reduce floodwait and account risk (default: `10`).
+- `ERROR_MESSAGE` : Set `True` or `False` to show or hide error messages in chat.
+- `PYTHON_VERSION` : Recommended `3.11.11` (or `3.12.8`) on Render for dependency compatibility.
 
 ---
 
 ## Commands
 
-- `/start` : Check Bot Is Working Or Not
-- `/help` : Check How To Use Bot
-- `/login` : Login Your Telegram String Session 
-- `/logout` : Logout Your Session 
-- `/cancel` : Cancel Your Any Ongoing Task
-- `/broadcast` : Broadcast Message To User (Admin Only)
+### User Commands
+- `/start` : Start the bot and view your access/subscription status
+- `/help` : View usage instructions and command list
+- `/checksub` : Check your subscription or admin status
+- `/login` : Log in with your Telegram account session (when `LOGIN_SYSTEM` is `True`)
+- `/logout` : Log out and clear your saved session
+- `/cancel` : Cancel an ongoing batch task
+
+### Admin Commands (Admins Only)
+- `/admin` : Open the admin control panel with buttons for **Active Users**, **Stats**, and **Admins List**
+- `/addsub <user_id> <days>` : Grant or extend a user's subscription by `<days>` days
+- `/removesub <user_id>` : Remove a user's subscription
+- `/checksub <user_id>` : Check a specific user's subscription status
+- `/addadmin <user_id>` : Promote a user to admin (unlimited access)
+- `/deladmin <user_id>` : Remove a user from database admins
+- `/broadcast` : Reply to a message with `/broadcast` to send it to all registered users
 
 ---
 
@@ -47,39 +69,15 @@
 
 __FOR PUBLIC CHATS__
 
-_just send post/s link_
+_Just send the post link (works in private chat or group)._
 
 
 __FOR PRIVATE CHATS__
 
-_first send invite link of the chat (unnecessary if the account of string session already member of the chat)
-then send post/s link_
+_First send the invite link of the chat (unnecessary if the logged-in/session account is already a member of the chat), then send the post link._
 
 
 __FOR BOT CHATS__
 
-_send link with '/b/', bot's username and message id, you might want to install some unofficial client (like - Plus Messenger) to get the id like below_
+_Send the link with `/b/`, the bot's username, and the message ID:_
 
-```
-https://t.me/b/botusername/4321
-```
-
-__MULTI POSTS__
-
-_send public/private posts link as explained above with formate "from - to" to send multiple messages like below_
-
-
-```
-https://t.me/xxxx/1001-1010
-
-https://t.me/c/xxxx/101 - 120
-```
-
-_note that space in between doesn't matter_
-
----
-
-## Credits
-
-- <b>Thanks To [BipinKrish](https://github.com/bipinkrish) For Base Repo
-- Thanks To [Tech VJ](https://github.com/VJBots) For Modification.</b>
