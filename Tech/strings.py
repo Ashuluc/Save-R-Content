@@ -1,36 +1,19 @@
-# Don't Remove Credit Tg - @VJ_Bots
-# Subscribe YouTube Channel For Amazing Bot https://youtube.com/@Tech_VJ
-# Ask Doubt on telegram @KingVJ01
 
-HELP_TXT = """**🌟 Help Menu** 
+HELP_TXT = """**🌟 Help Menu**
+
+**Commands:**
+• `/start` — Check bot & subscription status
+• `/login` — Connect your Telegram session (when login system is enabled)
+• `/logout` — Disconnect your saved session
+• `/checksub` — Check your subscription status
+• `/cancel` — Cancel an active batch task
+• `/admin` — Admin panel (Admins only)
 
 **__FOR PRIVATE CHATS__**
 
-__first send invite link of the chat (unnecessary if the account of string session already member of the chat)
-then send post/s link__
-
+__First send invite link of the chat (unnecessary if the account of string session is already a member of the chat), then send post/s link.__
 
 **__FOR BOT CHATS__**
 
-__send link with '/b/', bot's username and message id, you might want to install some unofficial client (like - Plus Messenger) to get the id like below__
+__Send link with '/b/', bot's username and message id:__
 
-```
-https://t.me/b/botusername/4321
-```
-
-**__MULTI POSTS__**
-
-__send public/private posts link as explained above with formate "from - to" to send multiple messages like below__
-
-
-```
-https://t.me/xxxx/1001-1010
-
-https://t.me/c/xxxx/101 - 120
-```
-
-__note that space in between doesn't matter__"""
-       
-# Don't Remove Credit Tg - @VJ_Bots
-# Subscribe YouTube Channel For Amazing Bot https://youtube.com/@Tech_VJ
-# Ask Doubt on telegram @KingVJ01
