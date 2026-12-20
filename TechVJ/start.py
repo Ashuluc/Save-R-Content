@@ -388,7 +388,7 @@ async def _build_main_panel(client: Client, uid: int, mention: str) -> tuple[str
         f"<b>👋 Hi {mention}, I am Save Restricted Content Bot, "
         f"I can send you restricted content by its post link.\n\n"
         f"{access_line}\n"
-        f"For downloading restricted content /login first.\n\n"
+        f"Optional: /login is only needed for private/member-restricted chats.\n\n"
         f"Know how to use bot by - /help</b>"
     )
     return text, InlineKeyboardMarkup(buttons)
@@ -1484,45 +1484,44 @@ async def save(client: Client, message: Message):
 
         acc = None
         connected_temp_client = False
+        session_notice = None
 
         if LOGIN_SYSTEM is True:
             user_data = await db.get_session(user_id)
-            if user_data is None:
-                await message.reply(
-                    "**For Downloading Restricted Content You Have To /login First.**"
-                )
-                return
             api_id = await db.get_api_id(user_id)
             api_hash = await db.get_api_hash(user_id)
-            if not api_id or not api_hash:
-                await message.reply("**API credentials missing. Please /login again.**")
-                return
-            try:
-                acc = Client(
-                    f"saverestricted_{user_id}",
-                    session_string=user_data,
-                    api_hash=api_hash,
-                    api_id=int(api_id),
-                    sleep_threshold=60,
-                )
-                await acc.connect()
-                connected_temp_client = True
-            except Exception:
-                return await message.reply(
-                    "**Your Login Session Expired. So /logout First Then Login Again By - /login**"
+            if user_data and api_id and api_hash:
+                try:
+                    acc = Client(
+                        f"saverestricted_{user_id}",
+                        session_string=user_data,
+                        api_hash=api_hash,
+                        api_id=int(api_id),
+                        sleep_threshold=60,
+                    )
+                    await acc.connect()
+                    connected_temp_client = True
+                except Exception:
+                    acc = TechVJUser
+                    session_notice = (
+                        "**Your saved login session could not be connected; trying shared/public fallback. "
+                        "Use /logout then /login to refresh.**"
+                    )
+            else:
+                acc = TechVJUser
+                session_notice = (
+                    "**Continuing without /login (public links still work; private/restricted chats may need /login).**"
                 )
         else:
-            if TechVJUser is None:
-                await safe_tg_call(
-                    lambda: client.send_message(
-                        message.chat.id,
-                        "**String Session is not Set**",
-                        reply_to_message_id=message.id,
-                    ),
-                    label="no_string_session",
-                )
-                return
             acc = TechVJUser
+
+        if session_notice and ("https://t.me/c/" in message.text or "https://t.me/b/" in message.text):
+            await safe_tg_call(
+                lambda: client.send_message(
+                    message.chat.id, session_notice, reply_to_message_id=message.id
+                ),
+                label="soft_login_notice",
+            )
 
         mode = await get_forward_mode()
         batch_temp.IS_BATCH[user_id] = False
@@ -1546,6 +1545,16 @@ async def save(client: Client, message: Message):
 
                 if "https://t.me/c/" in message.text:
                     if len(datas) < 5:
+                        break
+                    if acc is None:
+                        await safe_tg_call(
+                            lambda: client.send_message(
+                                message.chat.id,
+                                "**Private `/c/` links require a session. Use `/login` or configure a shared session.**",
+                                reply_to_message_id=message.id,
+                            ),
+                            label="no_acc_c",
+                        )
                         break
                     chatid = int("-100" + datas[4])
                     try:
@@ -1573,6 +1582,16 @@ async def save(client: Client, message: Message):
 
                 elif "https://t.me/b/" in message.text:
                     if len(datas) < 5:
+                        break
+                    if acc is None:
+                        await safe_tg_call(
+                            lambda: client.send_message(
+                                message.chat.id,
+                                "**Bot `/b/` links require a session. Use `/login` or configure a shared session.**",
+                                reply_to_message_id=message.id,
+                            ),
+                            label="no_acc_b",
+                        )
                         break
                     username = datas[4]
                     try:
@@ -1631,7 +1650,8 @@ async def save(client: Client, message: Message):
                             label="copy_pub_msg",
                         )
                         quota_note = ""
-                        if not await check_user_access(user_id)[0]:
+                        is_sub_or_admin, _, _ = await check_user_access(user_id)
+                        if not is_sub_or_admin:
                             left_after = await _consume_free_quota(user_id)
                             quota_note = f"\n• <b>Free Quota Left:</b> <code>{left_after}/{FREE_QUOTA_LIMIT}</code>"
                         await send_log(
@@ -1641,6 +1661,16 @@ async def save(client: Client, message: Message):
                             message=message,
                         )
                     except Exception:
+                        if acc is None:
+                            await safe_tg_call(
+                                lambda: client.send_message(
+                                    message.chat.id,
+                                    "**Could not copy this post directly and no session is available for fallback.**",
+                                    reply_to_message_id=message.id,
+                                ),
+                                label="no_acc_pub_fallback",
+                            )
+                            continue
                         try:
                             await handle_private(client, acc, message, username, msgid, mode)
                         except Exception as e:
