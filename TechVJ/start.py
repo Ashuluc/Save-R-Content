@@ -402,7 +402,7 @@ async def send_start(client: Client, message: Message):
         access_line = "<b>Access:</b> No active subscription"
 
     buttons = [
-        [InlineKeyboardButton("❣️ Developer", url="https://t.me/kingvj01")],
+       # [InlineKeyboardButton("❣️ Developer", url="https://t.me/kingvj01")],
         [
             InlineKeyboardButton("🔍 Admin sᴜᴘᴘᴏʀᴛ", url="https://t.me/Helping_sos_bot"),
             InlineKeyboardButton("🤖 ᴜᴘᴅᴀᴛᴇ ᴄʜᴀɴɴᴇʟ", url="https://t.me/GMsuppor"),
