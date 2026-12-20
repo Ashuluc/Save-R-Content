@@ -49,6 +49,9 @@ except ImportError:
     ACTIVE_USER_DAYS = 7
 
 
+FREE_QUOTA_LIMIT = 5
+
+
 class batch_temp(object):
     IS_BATCH = {}
 
@@ -57,6 +60,7 @@ MAX_PANEL_STACKS = 2000
 _RUNTIME_FORWARD_MODE = "user"  # "user" | "bot_anon"
 _RUNTIME_USER_ACTIVITY = {}
 _RUNTIME_FIRST_START = {}
+_RUNTIME_FREE_QUOTA_USED: dict[int, int] = {}
 _PANEL_NAV_STACK: OrderedDict[tuple[int, int], list[str]] = OrderedDict()
 
 
@@ -130,6 +134,38 @@ def _msg_link(chat_id: int, message_id: int | None) -> str | None:
     if s.startswith("-100"):
         return f"https://t.me/c/{s[4:]}/{int(message_id)}"
     return None
+
+
+async def _get_free_used(user_id: int) -> int:
+    uid = int(user_id)
+    used = _RUNTIME_FREE_QUOTA_USED.get(uid, 0)
+    if hasattr(db, "get_setting"):
+        try:
+            saved = await db.get_setting(f"free_quota:{uid}")
+            if saved is not None:
+                db_used = max(0, int(saved))
+                used = max(used, db_used)
+                _RUNTIME_FREE_QUOTA_USED[uid] = used
+        except Exception:
+            pass
+    return used
+
+
+async def _get_free_remaining(user_id: int) -> int:
+    used = await _get_free_used(user_id)
+    return max(0, FREE_QUOTA_LIMIT - used)
+
+
+async def _consume_free_quota(user_id: int) -> int:
+    uid = int(user_id)
+    used = (await _get_free_used(uid)) + 1
+    _RUNTIME_FREE_QUOTA_USED[uid] = used
+    if hasattr(db, "set_setting"):
+        try:
+            await db.set_setting(f"free_quota:{uid}", used)
+        except Exception:
+            pass
+    return max(0, FREE_QUOTA_LIMIT - used)
 
 
 async def _get_first_start_meta(user_id: int) -> tuple[str | None, str | None]:
@@ -325,12 +361,13 @@ async def _safe_edit_panel(
 
 async def _build_main_panel(client: Client, uid: int, mention: str) -> tuple[str, InlineKeyboardMarkup]:
     allowed, role, exp = await check_user_access(uid)
+    free_left = await _get_free_remaining(uid)
     if role == "admin":
         access_line = "<b>Access:</b> Unlimited (Admin)"
     elif role == "subscriber" and exp:
         access_line = f"<b>Access:</b> Active until <code>{exp.strftime('%Y-%m-%d %H:%M UTC')}</code>"
     else:
-        access_line = "<b>Access:</b> No active subscription"
+        access_line = f"<b>Access:</b> Free trial (<code>{free_left}/{FREE_QUOTA_LIMIT}</code> files left)"
 
     buttons = [
         [
@@ -367,12 +404,17 @@ async def _build_panel(client: Client, uid: int, mention: str, panel_key: str) -
 
     if panel_key == "sub":
         allowed, role, exp = await check_user_access(uid)
+        free_used = await _get_free_used(uid)
+        free_left = max(0, FREE_QUOTA_LIMIT - free_used)
         if role == "admin":
             status_line = "<b>Status:</b> Admin (Unlimited access)"
         elif role == "subscriber" and exp:
             status_line = f"<b>Status:</b> Active until <code>{exp.strftime('%Y-%m-%d %H:%M UTC')}</code>"
         else:
-            status_line = "<b>Status:</b> No active subscription"
+            status_line = (
+                f"<b>Status:</b> Free trial (<code>{free_left}</code>/<code>{FREE_QUOTA_LIMIT}</code> "
+                f"files remaining, <code>{free_used}</code> used)"
+            )
         text = (
             f"<b>💳 Subscription Status</b>\n\n"
             f"• <b>User ID:</b> <code>{uid}</code>\n"
@@ -732,6 +774,14 @@ async def check_user_access(user_id: int) -> tuple[bool, str, datetime | None]:
     return False, "none", None
 
 
+async def has_forward_permission(user_id: int) -> tuple[bool, str, datetime | None, int]:
+    allowed, role, exp = await check_user_access(user_id)
+    if allowed:
+        return True, role, exp, FREE_QUOTA_LIMIT
+    remaining = await _get_free_remaining(user_id)
+    return remaining > 0, "free", None, remaining
+
+
 def subscription_window_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -744,12 +794,23 @@ def subscription_window_markup() -> InlineKeyboardMarkup:
     )
 
 
-async def send_subscription_window(client: Client, chat_id: int, reply_to_id: int | None = None):
+async def send_subscription_window(
+    client: Client,
+    chat_id: int,
+    reply_to_id: int | None = None,
+    quota_exhausted: bool = False,
+):
+    header = (
+        f"<b>🔒 Free Quota Exhausted ({FREE_QUOTA_LIMIT}/{FREE_QUOTA_LIMIT} Used)</b>\n\n"
+        if quota_exhausted
+        else "<b>🔒 Subscription Required</b>\n\n"
+    )
     text = (
-        "<b>🔒 Subscription Required</b>\n\n"
+        f"{header}"
         "Your account does not currently have an active subscription plan.\n"
         "• <b>Admins:</b> Unlimited access\n"
-        "• <b>Subscribers:</b> Active plan required\n\n"
+        "• <b>Subscribers:</b> Active plan required\n"
+        f"• <b>Free Trial:</b> {FREE_QUOTA_LIMIT} files total (public &amp; private combined)\n\n"
         "Contact an admin to activate or renew your subscription."
     )
     sent = await safe_tg_call(
@@ -950,7 +1011,8 @@ async def cb_sub_status(client: Client, query: CallbackQuery):
     elif role == "subscriber" and exp:
         msg = f"Subscription active until {exp.strftime('%Y-%m-%d %H:%M UTC')}."
     else:
-        msg = "No active subscription found. Contact an admin to get access."
+        left = await _get_free_remaining(uid)
+        msg = f"No active subscription. Free trial left: {left}/{FREE_QUOTA_LIMIT} files."
     await query.answer(msg, show_alert=True)
     await send_log(
         client,
@@ -1240,7 +1302,11 @@ async def check_sub_cmd(client: Client, message: Message):
             f"User `{target_id}` has an **Active Subscription** until `{exp.strftime('%Y-%m-%d %H:%M UTC')}`."
         )
     else:
-        await message.reply_text(f"User `{target_id}` has **no active subscription**.")
+        left = await _get_free_remaining(target_id)
+        await message.reply_text(
+            f"User `{target_id}` has **no active subscription** "
+            f"(Free trial: `{left}/{FREE_QUOTA_LIMIT}` files left)."
+        )
     await send_log(
         client,
         f"<b>💳 /checksub</b> → Target: <code>{target_id}</code> (<code>{role}</code>)",
@@ -1371,9 +1437,11 @@ async def save(client: Client, message: Message):
         message=message,
     )
 
-    allowed, _, _ = await check_user_access(user_id)
+    allowed, role, _, free_left = await has_forward_permission(user_id)
     if not allowed:
-        await send_subscription_window(client, message.chat.id, reply_to_id=message.id)
+        await send_subscription_window(
+            client, message.chat.id, reply_to_id=message.id, quota_exhausted=True
+        )
         return
 
     if (
@@ -1460,13 +1528,20 @@ async def save(client: Client, message: Message):
         batch_temp.IS_BATCH[user_id] = False
         await send_log(
             client,
-            f"<b>📥 Batch Task Started</b>\n• <b>Destination:</b> {_fmt_chat(message.chat)}\n• <b>Mode:</b> <code>{mode}</code>\n• <b>Range:</b> <code>{fromID} - {toID}</code>",
+            f"<b>📥 Batch Task Started</b>\n• <b>Destination:</b> {_fmt_chat(message.chat)}\n• <b>Mode:</b> <code>{mode}</code>\n• <b>Range:</b> <code>{fromID} - {toID}</code>\n• <b>Access:</b> <code>{role}</code> (free left: <code>{free_left}</code>)",
             user=message.from_user,
             message=message,
         )
         try:
             for msgid in range(fromID, toID + 1):
                 if batch_temp.IS_BATCH.get(user_id):
+                    break
+
+                can_item, _, _, _ = await has_forward_permission(user_id)
+                if not can_item:
+                    await send_subscription_window(
+                        client, message.chat.id, reply_to_id=message.id, quota_exhausted=True
+                    )
                     break
 
                 if "https://t.me/c/" in message.text:
@@ -1555,9 +1630,13 @@ async def save(client: Client, message: Message):
                             ),
                             label="copy_pub_msg",
                         )
+                        quota_note = ""
+                        if not await check_user_access(user_id)[0]:
+                            left_after = await _consume_free_quota(user_id)
+                            quota_note = f"\n• <b>Free Quota Left:</b> <code>{left_after}/{FREE_QUOTA_LIMIT}</code>"
                         await send_log(
                             client,
-                            f"<b>✅ Forwarded (Public)</b>\n• <b>From:</b> {_fmt_chat(msg.chat or username)} (msg <code>{msgid}</code>)\n• <b>To:</b> {_fmt_chat(message.chat)}\n• <b>Mode:</b> <code>{mode}</code>\n• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                            f"<b>✅ Forwarded (Public)</b>\n• <b>From:</b> {_fmt_chat(msg.chat or username)} (msg <code>{msgid}</code>)\n• <b>To:</b> {_fmt_chat(message.chat)}\n• <b>Mode:</b> <code>{mode}</code>\n• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>{quota_note}",
                             user=message.from_user,
                             message=message,
                         )
@@ -1622,6 +1701,20 @@ async def handle_private(
     if batch_temp.IS_BATCH.get(user_id):
         return
 
+    is_paid_or_admin, _, _ = await check_user_access(user_id)
+
+    async def _after_private_success(tag: str):
+        quota_note = ""
+        if not is_paid_or_admin:
+            left_after = await _consume_free_quota(user_id)
+            quota_note = f"\n• <b>Free Quota Left:</b> <code>{left_after}/{FREE_QUOTA_LIMIT}</code>"
+        await send_log(
+            client,
+            f"<b>✅ Forwarded ({tag})</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>{quota_note}",
+            user=message.from_user,
+            message=message,
+        )
+
     if mode == "bot_anon" and message.chat.type in (
         enums.ChatType.GROUP,
         enums.ChatType.SUPERGROUP,
@@ -1637,12 +1730,7 @@ async def handle_private(
                 ),
                 label="anon_copy",
             )
-            await send_log(
-                client,
-                f"<b>✅ Forwarded (bot_anon)</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
-                user=message.from_user,
-                message=message,
-            )
+            await _after_private_success("bot_anon")
             return
         except Exception:
             pass
@@ -1659,12 +1747,7 @@ async def handle_private(
                 ),
                 label="send_text",
             )
-            await send_log(
-                client,
-                f"<b>✅ Sent Text</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Size:</b> <code>{_human_size(fsize)}</code>",
-                user=message.from_user,
-                message=message,
-            )
+            await _after_private_success("text")
         except Exception as e:
             print(f"[send text error] {e}")
             await send_log(
@@ -1827,12 +1910,7 @@ async def handle_private(
 
         try:
             await safe_tg_call(_upload, retries=6, label=f"upload_{msg_type.lower()}")
-            await send_log(
-                client,
-                f"<b>✅ Forwarded ({mode})</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Type:</b> <code>{mtype}</code>\n• <b>File:</b> <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
-                user=message.from_user,
-                message=message,
-            )
+            await _after_private_success(mode)
         except Exception as e:
             print(f"[upload {msg_type.lower()} error] {e}")
             await send_log(
