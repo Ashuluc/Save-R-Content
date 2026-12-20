@@ -1,4 +1,3 @@
-
 from datetime import datetime, timedelta, timezone
 import motor.motor_asyncio
 from config import DB_NAME, DB_URI
@@ -34,6 +33,7 @@ class Database:
         self.col = self.db.users
         self.subs = self.db.subscriptions
         self.admins = self.db.admins
+        self.settings = self.db.settings
 
     def new_user(self, id, name):
         now = datetime.now(timezone.utc)
@@ -45,6 +45,8 @@ class Database:
             api_hash=None,
             joined_at=now,
             last_active=now,
+            events=1,
+            tasks=0,
         )
 
     async def add_user(self, id, name):
@@ -57,7 +59,22 @@ class Database:
             {"id": int(id)},
             {
                 "$set": {"name": name, "last_active": now},
-                "$setOnInsert": {"id": int(id), "joined_at": now},
+                "$setOnInsert": {"id": int(id), "joined_at": now, "events": 0, "tasks": 0},
+            },
+            upsert=True,
+        )
+
+    async def record_user_event(self, user_id: int, is_task: bool = False):
+        now = datetime.now(timezone.utc)
+        inc = {"events": 1}
+        if is_task:
+            inc["tasks"] = 1
+        await self.col.update_one(
+            {"id": int(user_id)},
+            {
+                "$set": {"last_active": now},
+                "$setOnInsert": {"id": int(user_id), "joined_at": now},
+                "$inc": inc,
             },
             upsert=True,
         )
@@ -75,6 +92,22 @@ class Database:
     async def get_active_users_count(self, days: int = 7):
         cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
         return await self.col.count_documents({"last_active": {"$gte": cutoff}})
+
+    async def get_user_stats_breakdown(self, days: int = 7) -> dict:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=int(days))
+        total = await self.col.count_documents({})
+        active = await self.col.count_documents({"last_active": {"$gte": cutoff}})
+        inactive = max(0, total - active)
+        one_time = await self.col.count_documents(
+            {"$or": [{"events": {"$lte": 1}}, {"events": {"$exists": False}}]}
+        )
+        return {
+            "total": total,
+            "active": active,
+            "inactive": inactive,
+            "one_time": one_time,
+        }
 
     async def get_all_users(self):
         return self.col.find({})
@@ -168,6 +201,19 @@ class Database:
     async def get_db_admins(self) -> list[int]:
         cursor = self.admins.find({})
         return [int(d["user_id"]) async for d in cursor if "user_id" in d]
+
+    # ----------------- BOT SETTINGS -----------------
+
+    async def get_setting(self, key: str):
+        doc = await self.settings.find_one({"_id": key})
+        return doc.get("value") if doc else None
+
+    async def set_setting(self, key: str, value):
+        await self.settings.update_one(
+            {"_id": key},
+            {"$set": {"value": value, "updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
 
 
 _resolved_db_name = DB_NAME.strip() if isinstance(DB_NAME, str) and DB_NAME.strip() else "TechVJDemoBot"
