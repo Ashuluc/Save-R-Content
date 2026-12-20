@@ -405,7 +405,7 @@ async def send_start(client: Client, message: Message):
         [InlineKeyboardButton("❣️ Developer", url="https://t.me/kingvj01")],
         [
             InlineKeyboardButton("🔍 Admin sᴜᴘᴘᴏʀᴛ", url="https://t.me/Helping_sos_bot"),
-            InlineKeyboardButton("🤖 ᴜᴘᴅᴀᴛᴇ ᴄʜᴀɴɴᴇʟ", url="https://t.me/vj_bots"),
+            InlineKeyboardButton("🤖 ᴜᴘᴅᴀᴛᴇ ᴄʜᴀɴɴᴇʟ", url="https://t.me/GMsuppor"),
         ],
     ]
     if not allowed:
