@@ -1,14 +1,16 @@
-from pyrogram.types import Message
+import asyncio
 from pyrogram import Client, filters
 from pyrogram.errors import (
     ApiIdInvalid,
-    PhoneNumberInvalid,
-    PhoneCodeInvalid,
-    PhoneCodeExpired,
-    SessionPasswordNeeded,
+    FloodWait,
     PasswordHashInvalid,
+    PhoneCodeExpired,
+    PhoneCodeInvalid,
+    PhoneNumberInvalid,
+    SessionPasswordNeeded,
 )
-from config import API_ID, API_HASH
+from pyrogram.types import Message
+from config import API_HASH, API_ID
 from database.db import db
 
 SESSION_STRING_SIZE = 351
@@ -72,7 +74,7 @@ async def main(bot: Client, message: Message):
         return await phone_number_msg.reply("<b>process cancelled !</b>")
     phone_number = (phone_number_msg.text or "").strip()
 
-    client = Client(":memory:", api_id, api_hash)
+    client = Client(":memory:", api_id, api_hash, sleep_threshold=60)
     await client.connect()
     await phone_number_msg.reply("Sending OTP...")
     try:
@@ -137,7 +139,11 @@ async def main(bot: Client, message: Message):
 
     try:
         uclient = Client(
-            ":memory:", session_string=string_session, api_id=api_id, api_hash=api_hash
+            ":memory:",
+            session_string=string_session,
+            api_id=api_id,
+            api_hash=api_hash,
+            sleep_threshold=60,
         )
         await uclient.connect()
         await db.set_session(user_id, session=string_session)
@@ -150,9 +156,10 @@ async def main(bot: Client, message: Message):
     except Exception as e:
         return await message.reply_text(f"<b>ERROR IN LOGIN:</b> `{e}`")
 
-    await bot.send_message(
-        user_id,
-        "<b>Account Login Successfully.\n\nIf You Get Any Error Related To AUTH KEY Then /logout first and /login again</b>",
-    )
-
-
+    try:
+        await bot.send_message(
+            user_id,
+            "<b>Account Login Successfully.\n\nIf You Get Any Error Related To AUTH KEY Then /logout first and /login again</b>",
+        )
+    except FloodWait as fw:
+        await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
