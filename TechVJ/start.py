@@ -1762,8 +1762,15 @@ async def handle_private(
             )
             await _after_private_success("bot_anon")
             return
-        except Exception:
-            pass
+        except Exception as e:
+            await send_log(
+                client,
+                f"<b>⚠️ bot_anon copy_message failed, falling back</b>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                user=message.from_user,
+                message=message,
+            )
+
+            
 
     if msg_type == "Text":
         try:
