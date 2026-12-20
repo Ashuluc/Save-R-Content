@@ -161,7 +161,9 @@ def _fmt_chat(chat_obj_or_id) -> str:
     return f"<code>{html.escape(str(chat_obj_or_id))}</code>"
 
 
-async def record_activity(user_id: int, fname: str = "User", is_task: bool = False):
+async def record_activity(
+    user_id: int, fname: str = "User", username: str | None = None, is_task: bool = False
+):
     now = time.time()
     rec = _RUNTIME_USER_ACTIVITY.setdefault(
         user_id, {"first_seen": now, "last_seen": now, "events": 0, "tasks": 0}
@@ -171,7 +173,12 @@ async def record_activity(user_id: int, fname: str = "User", is_task: bool = Fal
     if is_task:
         rec["tasks"] += 1
     try:
-        await db.touch_user(user_id, fname)
+        await db.touch_user(user_id, fname, username=username)
+    except TypeError:
+        try:
+            await db.touch_user(user_id, fname)
+        except Exception:
+            pass
     except Exception:
         pass
     if hasattr(db, "record_user_event"):
@@ -211,7 +218,7 @@ async def get_user_breakdown() -> dict:
     for u in docs:
         uid = u.get("id") or u.get("_id")
         mem = _RUNTIME_USER_ACTIVITY.get(uid, {})
-        last_seen = u.get("last_seen") or mem.get("last_seen") or u.get("first_seen") or now
+        last_seen = u.get("last_active") or u.get("last_seen") or mem.get("last_seen") or u.get("joined_at") or now
         if isinstance(last_seen, datetime):
             last_seen = last_seen.timestamp()
         events = u.get("events", mem.get("events", 1))
@@ -364,15 +371,19 @@ async def send_start(client: Client, message: Message):
         return
     uid = message.from_user.id
     fname = message.from_user.first_name or "User"
+    uname = message.from_user.username
 
     is_new = False
     try:
         is_new = not await db.is_user_exist(uid)
         if is_new:
-            await db.add_user(uid, fname)
+            try:
+                await db.add_user(uid, fname, username=uname)
+            except TypeError:
+                await db.add_user(uid, fname)
     except Exception as e:
         print(f"[start db error] {e}")
-    await record_activity(uid, fname, is_task=False)
+    await record_activity(uid, fname, username=uname, is_task=False)
 
     if is_new:
         await send_log(
@@ -424,7 +435,9 @@ async def users_cmd(client: Client, message: Message):
     if not message.from_user:
         return
     uid = message.from_user.id
-    await record_activity(uid, message.from_user.first_name or "User", is_task=False)
+    await record_activity(
+        uid, message.from_user.first_name or "User", username=message.from_user.username, is_task=False
+    )
     stats = await get_user_breakdown()
 
     if not await is_admin(uid):
@@ -463,7 +476,10 @@ async def users_cmd(client: Client, message: Message):
 async def send_help(client: Client, message: Message):
     if message.from_user:
         await record_activity(
-            message.from_user.id, message.from_user.first_name or "User", is_task=False
+            message.from_user.id,
+            message.from_user.first_name or "User",
+            username=message.from_user.username,
+            is_task=False,
         )
     await safe_tg_call(
         lambda: client.send_message(chat_id=message.chat.id, text=f"{HELP_TXT}"),
@@ -509,11 +525,12 @@ def admin_panel_markup(mode: str = "user") -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📊 Stats", callback_data="adm_stats"),
             ],
             [
-                InlineKeyboardButton(user_lbl, callback_data="fwdmode_user"),
-                InlineKeyboardButton(anon_lbl, callback_data="fwdmode_bot_anon"),
+                InlineKeyboardButton("💳 Subscribed List", callback_data="adm_sub_list"),
+                InlineKeyboardButton("🛡️ Admins List", callback_data="adm_list"),
             ],
             [
-                InlineKeyboardButton("🛡️ Admins List", callback_data="adm_list"),
+                InlineKeyboardButton(user_lbl, callback_data="fwdmode_user"),
+                InlineKeyboardButton(anon_lbl, callback_data="fwdmode_bot_anon"),
             ],
         ]
     )
@@ -569,7 +586,8 @@ async def admin_panel_cmd(client: Client, message: Message):
     text = (
         "<b>🛠️ Admin Control Panel</b>\n\n"
         f"<b>Forwarding Mode:</b> <code>{mode}</code> (<code>/fwdmode</code>)\n"
-        "<b>User Breakdown:</b> <code>/users</code>\n\n"
+        "<b>User Breakdown:</b> <code>/users</code>\n"
+        "<b>Search Users:</b> <code>/finduser &lt;id | name | @username&gt;</code>\n\n"
         "<b>Subscription Commands:</b>\n"
         "• <code>/addsub &lt;user_id&gt; &lt;days&gt;</code>\n"
         "• <code>/removesub &lt;user_id&gt;</code>\n"
@@ -591,7 +609,63 @@ async def admin_panel_cmd(client: Client, message: Message):
     )
 
 
-@Client.on_callback_query(filters.regex(r"^adm_(active|stats|list)$"))
+@Client.on_message(filters.command(["finduser"]))
+async def find_user_cmd(client: Client, message: Message):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply_text("Usage: `/finduser <user_id | name | @username>`")
+        return
+
+    query_str = parts[1].strip()
+    if not hasattr(db, "search_users"):
+        await message.reply_text("User search is not available in this database version.")
+        return
+
+    results = await db.search_users(query_str, limit=15)
+    if not results:
+        await message.reply_text(f"No users found matching `{query_str}`.")
+        return
+
+    blocks = []
+    for u in results:
+        uname = f" (@{html.escape(u['username'])})" if u.get("username") else ""
+        if u.get("expires_at"):
+            sub_line = f"Subscribed until <code>{u['expires_at'].strftime('%Y-%m-%d %H:%M UTC')}</code>"
+        else:
+            sub_line = "Unsubscribed"
+        last_act = (
+            u["last_active"].strftime("%Y-%m-%d %H:%M UTC")
+            if isinstance(u.get("last_active"), datetime)
+            else "unknown"
+        )
+        blocks.append(
+            f"• <b>{html.escape(u['name'])}</b>{uname}\n"
+            f"  ID: <code>{u['id']}</code> | {sub_line}\n"
+            f"  Last active: <code>{last_act}</code> | Events: <code>{u['events']}</code>\n"
+            f"  Quick: <code>/addsub {u['id']} 30</code>"
+        )
+
+    text = (
+        f"<b>🔍 Search Results for</b> <code>{html.escape(query_str)}</code> "
+        f"(<b>{len(results)}</b>)\n\n" + "\n\n".join(blocks)
+    )
+    if len(text) > 4000:
+        text = text[:3950] + "\n\n<i>Truncated. Narrow your search query.</i>"
+
+    await safe_tg_call(
+        lambda: client.send_message(
+            message.chat.id,
+            text,
+            reply_to_message_id=message.id,
+            parse_mode=enums.ParseMode.HTML,
+        ),
+        label="finduser",
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^adm_(active|stats|list|sub_list)$"))
 async def cb_admin_panel(client: Client, query: CallbackQuery):
     if not query.from_user or not await is_admin(query.from_user.id):
         await query.answer("Admin only.", show_alert=True)
@@ -625,6 +699,35 @@ async def cb_admin_panel(client: Client, query: CallbackQuery):
             f"• <b>Active Subscriptions:</b> <code>{subs}</code>\n"
             f"• <b>Forward Mode:</b> <code>{mode}</code>"
         )
+        await query.message.edit_text(
+            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
+        )
+        await query.answer()
+
+    elif action == "sub_list":
+        subs = (
+            await db.get_subscribed_users_list(limit=60)
+            if hasattr(db, "get_subscribed_users_list")
+            else []
+        )
+        if not subs:
+            lines = "• No active subscriptions right now."
+        else:
+            rows = []
+            for s in subs:
+                uname = f" (@{html.escape(s['username'])})" if s.get("username") else ""
+                exp_str = s["expires_at"].strftime("%Y-%m-%d")
+                rows.append(
+                    f"• <code>{s['id']}</code> — {html.escape(s['name'])}{uname} (exp <code>{exp_str}</code>)"
+                )
+            lines = "\n".join(rows)
+        text = (
+            f"<b>💳 Subscribed Users ({len(subs)})</b>\n\n"
+            f"{lines}\n\n"
+            "<i>Search unsubscribed/any user:</i> <code>/finduser &lt;id | name | @username&gt;</code>"
+        )
+        if len(text) > 4000:
+            text = text[:3950] + "\n\n<i>Truncated.</i>"
         await query.message.edit_text(
             text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
         )
@@ -822,7 +925,7 @@ async def save(client: Client, message: Message):
 
     user_id = message.from_user.id
     first_name = message.from_user.first_name or "User"
-    await record_activity(user_id, first_name, is_task=True)
+    await record_activity(user_id, first_name, username=message.from_user.username, is_task=True)
 
     allowed, _, _ = await check_user_access(user_id)
     if not allowed:
