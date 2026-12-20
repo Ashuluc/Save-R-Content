@@ -2,6 +2,7 @@ import os
 import html
 import time
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timezone
 import pyrogram
 from pyrogram import Client, filters, enums
@@ -52,8 +53,11 @@ class batch_temp(object):
     IS_BATCH = {}
 
 
+MAX_PANEL_STACKS = 2000
 _RUNTIME_FORWARD_MODE = "user"  # "user" | "bot_anon"
 _RUNTIME_USER_ACTIVITY = {}
+_RUNTIME_FIRST_START = {}
+_PANEL_NAV_STACK: OrderedDict[tuple[int, int], list[str]] = OrderedDict()
 
 
 def _safe_remove(path: str | None):
@@ -91,6 +95,75 @@ def _make_bar(pct: float, length: int = 10) -> str:
     return "■" * filled + "□" * (length - filled)
 
 
+def _truncate_html_lines(header: str, lines: list[str], footer: str = "", limit: int = 3950) -> str:
+    kept: list[str] = []
+    current_len = len(header) + len(footer)
+    for line in lines:
+        add_len = len(line) + (1 if kept else 0)
+        if current_len + add_len > limit:
+            break
+        kept.append(line)
+        current_len += add_len
+    body = "\n".join(kept) if kept else "• No entries to display."
+    truncated_note = "\n\n<i>Truncated to fit Telegram limits.</i>" if len(kept) < len(lines) else ""
+    return f"{header}{body}{footer}{truncated_note}"
+
+
+def _format_help_html(raw_help: str) -> str:
+    parts = raw_help.split("**")
+    out = []
+    for idx, part in enumerate(parts):
+        escaped = html.escape(part)
+        out.append(f"<b>{escaped}</b>" if idx % 2 == 1 else escaped)
+    return "".join(out)
+
+
+def _user_link(user_id: int, name: str) -> str:
+    safe_name = html.escape(name or "User")
+    return f'<a href="tg://user?id={int(user_id)}">{safe_name}</a>'
+
+
+def _msg_link(chat_id: int, message_id: int | None) -> str | None:
+    if not message_id:
+        return None
+    s = str(chat_id)
+    if s.startswith("-100"):
+        return f"https://t.me/c/{s[4:]}/{int(message_id)}"
+    return None
+
+
+async def _get_first_start_meta(user_id: int) -> tuple[str | None, str | None]:
+    uid = int(user_id)
+    if uid in _RUNTIME_FIRST_START:
+        meta = _RUNTIME_FIRST_START[uid]
+        return meta.get("ts"), meta.get("link")
+    if hasattr(db, "get_setting"):
+        try:
+            saved = await db.get_setting(f"first_start:{uid}")
+            if isinstance(saved, dict):
+                ts = saved.get("ts")
+                link = saved.get("link")
+                _RUNTIME_FIRST_START[uid] = {"ts": ts, "link": link}
+                return ts, link
+        except Exception:
+            pass
+    return None, None
+
+
+async def _set_first_start_meta(user_id: int, ts: str, link: str | None):
+    uid = int(user_id)
+    if uid in _RUNTIME_FIRST_START:
+        return
+    _RUNTIME_FIRST_START[uid] = {"ts": ts, "link": link}
+    if hasattr(db, "set_setting"):
+        try:
+            existing = await db.get_setting(f"first_start:{uid}")
+            if not existing:
+                await db.set_setting(f"first_start:{uid}", {"ts": ts, "link": link})
+        except Exception:
+            pass
+
+
 async def safe_tg_call(coro_factory, retries: int = 6, label: str = "tg"):
     for attempt in range(1, retries + 1):
         try:
@@ -103,14 +176,55 @@ async def safe_tg_call(coro_factory, retries: int = 6, label: str = "tg"):
     raise RuntimeError(f"Exceeded FloodWait retries for {label}")
 
 
-async def send_log(client: Client, text: str):
+async def send_log(
+    client: Client,
+    text: str,
+    user: pyrogram.types.User | None = None,
+    user_id: int | None = None,
+    name: str | None = None,
+    username: str | None = None,
+    message: Message | None = None,
+):
     if not LOG_CHANNEL:
         return
+
+    uid = user.id if user else user_id
+    uname = user.username if user else username
+    fname = (user.first_name or "User") if user else (name or "User")
+
+    actor_block = ""
+    if uid is not None:
+        uname_part = f" (@{html.escape(uname)})" if uname else ""
+        first_ts, first_link = await _get_first_start_meta(int(uid))
+        first_line = ""
+        if first_ts or first_link:
+            link_html = f' — <a href="{html.escape(first_link)}">start msg</a>' if first_link else ""
+            ts_html = f"<code>{html.escape(first_ts)}</code>" if first_ts else ""
+            first_line = f"\n• <b>First Start:</b> {ts_html}{link_html}"
+
+        msg_line = ""
+        if message is not None:
+            mlink = _msg_link(message.chat.id, message.id)
+            msg_line = (
+                f"\n• <b>Msg:</b> <code>{message.id}</code> in {_fmt_chat(message.chat)}"
+                + (f' (<a href="{html.escape(mlink)}">link</a>)' if mlink else "")
+            )
+
+        actor_block = (
+            f"\n• <b>User:</b> {_user_link(int(uid), fname)}{uname_part}"
+            f"\n• <b>User ID:</b> <code>{int(uid)}</code>"
+            f"{first_line}{msg_line}"
+        )
+
+    payload = f"{text}{actor_block}"
+    if len(payload) > 4050:
+        payload = payload[:4000] + "\n<i>...truncated</i>"
+
     try:
         await safe_tg_call(
             lambda: client.send_message(
                 int(LOG_CHANNEL),
-                text,
+                payload,
                 parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True,
             ),
@@ -159,6 +273,333 @@ def _fmt_chat(chat_obj_or_id) -> str:
         )
         return f"{html.escape(title)} (<code>{chat_obj_or_id.id}</code>)"
     return f"<code>{html.escape(str(chat_obj_or_id))}</code>"
+
+
+# ----------------- NAVIGATION / PANEL HELPERS -----------------
+
+def _nav_row(include_back: bool = True) -> list[InlineKeyboardButton]:
+    row = []
+    if include_back:
+        row.append(InlineKeyboardButton("⬅️ Back", callback_data="nav_back"))
+    row.append(InlineKeyboardButton("❌ Close", callback_data="nav_close"))
+    return row
+
+
+def _push_nav(chat_id: int, message_id: int, panel_key: str):
+    key = (int(chat_id), int(message_id))
+    stack = _PANEL_NAV_STACK.get(key, [])
+    if not stack or stack[-1] != panel_key:
+        stack = [*stack[-19:], panel_key]
+    _PANEL_NAV_STACK[key] = stack
+    _PANEL_NAV_STACK.move_to_end(key)
+    while len(_PANEL_NAV_STACK) > MAX_PANEL_STACKS:
+        _PANEL_NAV_STACK.popitem(last=False)
+
+
+def _pop_nav(chat_id: int, message_id: int) -> str:
+    key = (int(chat_id), int(message_id))
+    stack = _PANEL_NAV_STACK.get(key, [])
+    if key in _PANEL_NAV_STACK:
+        _PANEL_NAV_STACK.move_to_end(key, last=True)
+    if len(stack) >= 2:
+        stack.pop()
+        return stack[-1]
+    return "main"
+
+
+async def _safe_edit_panel(
+    query: CallbackQuery,
+    text: str,
+    markup: InlineKeyboardMarkup,
+    toast: str | None = None,
+):
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
+        await query.answer(toast or "")
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" in str(e):
+            await query.answer(toast or "Already up to date.")
+        else:
+            await query.answer("Could not refresh panel.", show_alert=False)
+
+
+async def _build_main_panel(client: Client, uid: int, mention: str) -> tuple[str, InlineKeyboardMarkup]:
+    allowed, role, exp = await check_user_access(uid)
+    if role == "admin":
+        access_line = "<b>Access:</b> Unlimited (Admin)"
+    elif role == "subscriber" and exp:
+        access_line = f"<b>Access:</b> Active until <code>{exp.strftime('%Y-%m-%d %H:%M UTC')}</code>"
+    else:
+        access_line = "<b>Access:</b> No active subscription"
+
+    buttons = [
+        [
+            InlineKeyboardButton("🔍 Admin sᴜᴘᴘᴏʀᴛ", url="https://t.me/Helping_sos_bot"),
+            InlineKeyboardButton("🤖 ᴜᴘᴅᴀᴛᴇ ᴄʜᴀɴɴᴇʟ", url="https://t.me/GMsuppor"),
+        ],
+        [
+            InlineKeyboardButton("📖 Help Menu", callback_data="panel_help"),
+            InlineKeyboardButton("💳 My Status", callback_data="panel_sub"),
+        ],
+    ]
+    if await is_admin(uid):
+        buttons.append([InlineKeyboardButton("🛠️ Admin Panel", callback_data="panel_admin")])
+    if not allowed:
+        buttons.insert(0, [InlineKeyboardButton("🔒 Subscription Info", callback_data="sub_status")])
+
+    text = (
+        f"<b>👋 Hi {mention}, I am Save Restricted Content Bot, "
+        f"I can send you restricted content by its post link.\n\n"
+        f"{access_line}\n"
+        f"For downloading restricted content /login first.\n\n"
+        f"Know how to use bot by - /help</b>"
+    )
+    return text, InlineKeyboardMarkup(buttons)
+
+
+async def _build_panel(client: Client, uid: int, mention: str, panel_key: str) -> tuple[str, InlineKeyboardMarkup]:
+    if panel_key == "main":
+        return await _build_main_panel(client, uid, mention)
+
+    if panel_key == "help":
+        kb = InlineKeyboardMarkup([_nav_row(include_back=True)])
+        return _format_help_html(HELP_TXT), kb
+
+    if panel_key == "sub":
+        allowed, role, exp = await check_user_access(uid)
+        if role == "admin":
+            status_line = "<b>Status:</b> Admin (Unlimited access)"
+        elif role == "subscriber" and exp:
+            status_line = f"<b>Status:</b> Active until <code>{exp.strftime('%Y-%m-%d %H:%M UTC')}</code>"
+        else:
+            status_line = "<b>Status:</b> No active subscription"
+        text = (
+            f"<b>💳 Subscription Status</b>\n\n"
+            f"• <b>User ID:</b> <code>{uid}</code>\n"
+            f"• {status_line}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔄 Refresh", callback_data="panel_sub"),
+                    InlineKeyboardButton("📩 Contact Admin", url="https://t.me/Helping_sos_bot"),
+                ],
+                _nav_row(include_back=True),
+            ]
+        )
+        return text, kb
+
+    if panel_key == "admin":
+        if not await is_admin(uid):
+            return "<b>Admin only.</b>", InlineKeyboardMarkup([_nav_row(include_back=True)])
+        mode = await get_forward_mode()
+        text = (
+            "<b>🛠️ Admin Control Panel</b>\n\n"
+            f"<b>Forwarding Mode:</b> <code>{mode}</code> (<code>/fwdmode</code>)\n"
+            "<b>User Breakdown:</b> <code>/users</code>\n"
+            "<b>Search Users:</b> <code>/finduser &lt;id | name | @username&gt;</code>\n\n"
+            "<b>Subscription Commands:</b>\n"
+            "• <code>/addsub &lt;user_id&gt; &lt;days&gt;</code>\n"
+            "• <code>/removesub &lt;user_id&gt;</code>\n"
+            "• <code>/checksub [user_id]</code>\n\n"
+            "<b>Admin &amp; Broadcast Commands:</b>\n"
+            "• <code>/addadmin &lt;user_id&gt;</code>\n"
+            "• <code>/deladmin &lt;user_id&gt;</code>\n"
+            "• Reply to a post and send <code>/broadcast</code>"
+        )
+        return text, admin_panel_markup(mode, include_back=True)
+
+    if panel_key == "adm_active":
+        stats = await get_user_breakdown()
+        text = (
+            f"<b>🟢 Active Users ({ACTIVE_USER_DAYS}d window)</b>\n\n"
+            f"• <b>Active Users:</b> <code>{stats['active']}</code>\n"
+            f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
+            f"• <b>One-Time Only:</b> <code>{stats['one_time']}</code>\n"
+            f"• <b>Total Registered Users:</b> <code>{stats['total']}</code>"
+        )
+        return text, admin_panel_markup(await get_forward_mode(), include_back=True)
+
+    if panel_key == "adm_stats":
+        stats = await get_user_breakdown()
+        mode = await get_forward_mode()
+        subs = await db.count_active_subscriptions()
+        text = (
+            "<b>📊 Bot Statistics</b>\n\n"
+            f"• <b>Total Users:</b> <code>{stats['total']}</code>\n"
+            f"• <b>Active Users ({ACTIVE_USER_DAYS}d):</b> <code>{stats['active']}</code>\n"
+            f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
+            f"• <b>One-Time Only:</b> <code>{stats['one_time']}</code>\n"
+            f"• <b>Active Subscriptions:</b> <code>{subs}</code>\n"
+            f"• <b>Forward Mode:</b> <code>{mode}</code>"
+        )
+        return text, admin_panel_markup(mode, include_back=True)
+
+    if panel_key == "adm_sub_list":
+        subs = (
+            await db.get_subscribed_users_list(limit=60)
+            if hasattr(db, "get_subscribed_users_list")
+            else []
+        )
+        rows = []
+        for s in subs:
+            uname = f" (@{html.escape(s['username'])})" if s.get("username") else ""
+            exp_str = s["expires_at"].strftime("%Y-%m-%d")
+            rows.append(
+                f"• <code>{s['id']}</code> — {html.escape(s['name'])}{uname} (exp <code>{exp_str}</code>)"
+            )
+        header = f"<b>💳 Subscribed Users ({len(subs)})</b>\n\n"
+        footer = "\n\n<i>Search unsubscribed/any user:</i> <code>/finduser &lt;id | name | @username&gt;</code>"
+        text = _truncate_html_lines(header, rows, footer=footer, limit=3900)
+        return text, admin_panel_markup(await get_forward_mode(), include_back=True)
+
+    if panel_key == "adm_list":
+        db_admins = await db.get_db_admins()
+        cfg_admins = [int(x) for x in CONFIG_ADMINS if str(x).lstrip("-").isdigit()]
+        all_admins = sorted(set(cfg_admins + db_admins))
+        lines = "\n".join(f"• <code>{aid}</code>" for aid in all_admins) or "• None"
+        text = f"<b>🛡️ Admins (Unlimited Access)</b>\n\n{lines}"
+        return text, admin_panel_markup(await get_forward_mode(), include_back=True)
+
+    return await _build_main_panel(client, uid, mention)
+
+
+# ----------------- FORWARDED MESSAGE ID EXTRACTOR -----------------
+
+def _extract_forward_info(msg: Message) -> dict:
+    info = {
+        "is_forwarded": False,
+        "kind": "none",
+        "user_id": None,
+        "user_name": None,
+        "username": None,
+        "sender_name": None,
+        "chat_id": None,
+        "chat_title": None,
+        "chat_username": None,
+        "msg_id": None,
+        "date": None,
+    }
+
+    origin = getattr(msg, "forward_origin", None)
+    if origin is not None:
+        info["is_forwarded"] = True
+        info["date"] = getattr(origin, "date", None)
+        sender_user = getattr(origin, "sender_user", None)
+        sender_chat = getattr(origin, "sender_chat", None)
+        chat = getattr(origin, "chat", None)
+        sender_user_name = getattr(origin, "sender_user_name", None)
+        if sender_user is not None:
+            info["kind"] = "user"
+            info["user_id"] = getattr(sender_user, "id", None)
+            info["user_name"] = " ".join(
+                p for p in (getattr(sender_user, "first_name", None), getattr(sender_user, "last_name", None)) if p
+            ) or "User"
+            info["username"] = getattr(sender_user, "username", None)
+        elif sender_user_name:
+            info["kind"] = "hidden_user"
+            info["sender_name"] = sender_user_name
+        elif chat is not None:
+            info["kind"] = "channel_or_chat"
+            info["chat_id"] = getattr(chat, "id", None)
+            info["chat_title"] = getattr(chat, "title", None) or getattr(chat, "first_name", None)
+            info["chat_username"] = getattr(chat, "username", None)
+            info["msg_id"] = getattr(origin, "message_id", None)
+        elif sender_chat is not None:
+            info["kind"] = "sender_chat"
+            info["chat_id"] = getattr(sender_chat, "id", None)
+            info["chat_title"] = getattr(sender_chat, "title", None)
+            info["chat_username"] = getattr(sender_chat, "username", None)
+        return info
+
+    fwd_from = getattr(msg, "forward_from", None)
+    fwd_chat = getattr(msg, "forward_from_chat", None)
+    fwd_sender_name = getattr(msg, "forward_sender_name", None)
+    fwd_msg_id = getattr(msg, "forward_from_message_id", None)
+    fwd_date = getattr(msg, "forward_date", None)
+
+    if fwd_from or fwd_chat or fwd_sender_name or fwd_date:
+        info["is_forwarded"] = True
+        info["date"] = fwd_date
+        info["msg_id"] = fwd_msg_id
+        if fwd_from:
+            info["kind"] = "user"
+            info["user_id"] = getattr(fwd_from, "id", None)
+            info["user_name"] = " ".join(
+                p for p in (getattr(fwd_from, "first_name", None), getattr(fwd_from, "last_name", None)) if p
+            ) or "User"
+            info["username"] = getattr(fwd_from, "username", None)
+        elif fwd_chat:
+            info["kind"] = "channel_or_chat"
+            info["chat_id"] = getattr(fwd_chat, "id", None)
+            info["chat_title"] = getattr(fwd_chat, "title", None) or getattr(fwd_chat, "first_name", None)
+            info["chat_username"] = getattr(fwd_chat, "username", None)
+        elif fwd_sender_name:
+            info["kind"] = "hidden_user"
+            info["sender_name"] = fwd_sender_name
+
+    return info
+
+
+@Client.on_message(filters.command(["id", "getid"]))
+async def get_id_cmd(client: Client, message: Message):
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    await record_activity(
+        uid, message.from_user.first_name or "User", username=message.from_user.username, is_task=False
+    )
+
+    lines = [
+        "<b>🆔 ID Lookup</b>",
+        f"• <b>Your ID:</b> <code>{uid}</code>",
+        f"• <b>Chat ID:</b> <code>{message.chat.id}</code>",
+    ]
+
+    target = message.reply_to_message
+    if target:
+        lines.append(f"• <b>Replied Message ID:</b> <code>{target.id}</code>")
+        if target.from_user:
+            uname = f" (@{html.escape(target.from_user.username)})" if target.from_user.username else ""
+            lines.append(
+                f"• <b>Replied Author:</b> {html.escape(target.from_user.first_name or 'User')}{uname} — <code>{target.from_user.id}</code>"
+            )
+
+        fwd = _extract_forward_info(target)
+        if fwd["is_forwarded"]:
+            lines.append("\n<b>↪️ Forwarded Origin</b>")
+            if fwd["kind"] == "user":
+                uname = f" (@{html.escape(fwd['username'])})" if fwd["username"] else ""
+                lines.append(f"• <b>Forwarded User:</b> {html.escape(fwd['user_name'] or 'User')}{uname}")
+                lines.append(f"• <b>Forwarded User ID:</b> <code>{fwd['user_id']}</code>")
+            elif fwd["kind"] == "hidden_user":
+                lines.append(f"• <b>Forwarded Sender:</b> {html.escape(fwd['sender_name'] or 'Hidden User')}")
+                lines.append("• <b>Forwarded User ID:</b> <i>Hidden by user's privacy settings</i>")
+            elif fwd["kind"] in ("channel_or_chat", "sender_chat"):
+                uname = f" (@{html.escape(fwd['chat_username'])})" if fwd["chat_username"] else ""
+                lines.append(f"• <b>Forwarded Chat:</b> {html.escape(fwd['chat_title'] or 'Chat')}{uname}")
+                lines.append(f"• <b>Forwarded Chat ID:</b> <code>{fwd['chat_id']}</code>")
+                if fwd["msg_id"] is not None:
+                    lines.append(f"• <b>Original Message ID:</b> <code>{fwd['msg_id']}</code>")
+        else:
+            lines.append("\n<i>Replied message has no forward tag.</i>")
+
+    await safe_tg_call(
+        lambda: client.send_message(
+            chat_id=message.chat.id,
+            text="\n".join(lines),
+            reply_to_message_id=message.id,
+            parse_mode=enums.ParseMode.HTML,
+        ),
+        label="id_cmd",
+    )
+    await send_log(
+        client,
+        "<b>🆔 ID Lookup Used</b>"
+        + (f"\n• <b>Replied To:</b> <code>{target.id}</code>" if target else ""),
+        user=message.from_user,
+        message=message,
+    )
 
 
 async def record_activity(
@@ -297,7 +738,8 @@ def subscription_window_markup() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("💳 Check My Status", callback_data="sub_status"),
                 InlineKeyboardButton("📩 Contact Admin", url="https://t.me/Helping_sos_bot"),
-            ]
+            ],
+            _nav_row(include_back=True),
         ]
     )
 
@@ -310,7 +752,7 @@ async def send_subscription_window(client: Client, chat_id: int, reply_to_id: in
         "• <b>Subscribers:</b> Active plan required\n\n"
         "Contact an admin to activate or renew your subscription."
     )
-    await safe_tg_call(
+    sent = await safe_tg_call(
         lambda: client.send_message(
             chat_id=chat_id,
             text=text,
@@ -320,6 +762,8 @@ async def send_subscription_window(client: Client, chat_id: int, reply_to_id: in
         ),
         label="sub_window",
     )
+    if sent:
+        _push_nav(sent.chat.id, sent.id, "sub")
 
 
 async def progress(current: int, total: int, status_msg: Message, stage: str, state: dict):
@@ -385,48 +829,31 @@ async def send_start(client: Client, message: Message):
         print(f"[start db error] {e}")
     await record_activity(uid, fname, username=uname, is_task=False)
 
-    if is_new:
-        await send_log(
-            client,
-            f"<b>🆕 New User Started Bot</b>\n"
-            f"• <b>Name:</b> {html.escape(fname)}\n"
-            f"• <b>User ID:</b> <code>{uid}</code>",
-        )
+    now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    start_link = _msg_link(message.chat.id, message.id)
+    existing_ts, _ = await _get_first_start_meta(uid)
+    if is_new or not existing_ts:
+        await _set_first_start_meta(uid, now_ts, start_link)
 
-    allowed, role, exp = await check_user_access(uid)
-    if role == "admin":
-        access_line = "<b>Access:</b> Unlimited (Admin)"
-    elif role == "subscriber" and exp:
-        access_line = f"<b>Access:</b> Active until <code>{exp.strftime('%Y-%m-%d %H:%M UTC')}</code>"
-    else:
-        access_line = "<b>Access:</b> No active subscription"
-
-    buttons = [
-       # [InlineKeyboardButton("❣️ Developer", url="https://t.me/kingvj01")],
-        [
-            InlineKeyboardButton("🔍 Admin sᴜᴘᴘᴏʀᴛ", url="https://t.me/Helping_sos_bot"),
-            InlineKeyboardButton("🤖 ᴜᴘᴅᴀᴛᴇ ᴄʜᴀɴɴᴇʟ", url="https://t.me/GMsuppor"),
-        ],
-    ]
-    if not allowed:
-        buttons.insert(0, [InlineKeyboardButton("🔒 Subscription Info", callback_data="sub_status")])
-
-    reply_markup = InlineKeyboardMarkup(buttons)
-    await safe_tg_call(
+    text, reply_markup = await _build_main_panel(client, uid, message.from_user.mention)
+    sent = await safe_tg_call(
         lambda: client.send_message(
             chat_id=message.chat.id,
-            text=(
-                f"<b>👋 Hi {message.from_user.mention}, I am Save Restricted Content Bot, "
-                f"I can send you restricted content by its post link.\n\n"
-                f"{access_line}\n"
-                f"For downloading restricted content /login first.\n\n"
-                f"Know how to use bot by - /help</b>"
-            ),
+            text=text,
             reply_markup=reply_markup,
             reply_to_message_id=message.id,
             parse_mode=enums.ParseMode.HTML,
         ),
         label="start",
+    )
+    if sent:
+        _PANEL_NAV_STACK[(sent.chat.id, sent.id)] = ["main"]
+
+    await send_log(
+        client,
+        "<b>🆕 New User Started Bot</b>" if is_new else "<b>▶️ /start Clicked</b>",
+        user=message.from_user,
+        message=message,
     )
 
 
@@ -446,10 +873,12 @@ async def users_cmd(client: Client, message: Message):
                 message.chat.id,
                 f"👥 <b>Total Bot Users:</b> <code>{stats['total']}</code>",
                 reply_to_message_id=message.id,
+                reply_markup=InlineKeyboardMarkup([_nav_row(include_back=False)]),
                 parse_mode=enums.ParseMode.HTML,
             ),
             label="users_non_admin",
         )
+        await send_log(client, "<b>👥 /users Clicked (Non-Admin)</b>", user=message.from_user, message=message)
         return
 
     mode = await get_forward_mode()
@@ -461,15 +890,19 @@ async def users_cmd(client: Client, message: Message):
         f"• <b>One-Time Only (≤1 use):</b> <code>{stats['one_time']}</code>\n"
         f"• <b>Forward Mode:</b> <code>{mode}</code>"
     )
-    await safe_tg_call(
+    sent = await safe_tg_call(
         lambda: client.send_message(
             message.chat.id,
             text,
             reply_to_message_id=message.id,
+            reply_markup=admin_panel_markup(mode, include_back=False),
             parse_mode=enums.ParseMode.HTML,
         ),
         label="users_admin",
     )
+    if sent:
+        _PANEL_NAV_STACK[(sent.chat.id, sent.id)] = ["main", "admin"]
+    await send_log(client, "<b>📊 /users Clicked (Admin)</b>", user=message.from_user, message=message)
 
 
 @Client.on_message(filters.command(["help"]))
@@ -481,10 +914,17 @@ async def send_help(client: Client, message: Message):
             username=message.from_user.username,
             is_task=False,
         )
-    await safe_tg_call(
-        lambda: client.send_message(chat_id=message.chat.id, text=f"{HELP_TXT}"),
+    sent = await safe_tg_call(
+        lambda: client.send_message(
+            chat_id=message.chat.id,
+            text=f"{HELP_TXT}",
+            reply_markup=InlineKeyboardMarkup([_nav_row(include_back=False)]),
+        ),
         label="help",
     )
+    if sent:
+        _PANEL_NAV_STACK[(sent.chat.id, sent.id)] = ["main", "help"]
+    await send_log(client, "<b>📖 /help Clicked</b>", user=message.from_user, message=message)
 
 
 @Client.on_message(filters.command(["cancel"]))
@@ -496,6 +936,7 @@ async def send_cancel(client: Client, message: Message):
         lambda: client.send_message(chat_id=message.chat.id, text="**Batch Successfully Cancelled.**"),
         label="cancel",
     )
+    await send_log(client, "<b>🛑 /cancel Clicked</b>", user=message.from_user, message=message)
 
 
 @Client.on_callback_query(filters.regex(r"^sub_status$"))
@@ -511,11 +952,63 @@ async def cb_sub_status(client: Client, query: CallbackQuery):
     else:
         msg = "No active subscription found. Contact an admin to get access."
     await query.answer(msg, show_alert=True)
+    await send_log(
+        client,
+        f"<b>🖱️ Button Click:</b> <code>{html.escape(query.data)}</code> → <code>{role}</code>",
+        user=query.from_user,
+        message=query.message,
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^nav_(back|close)$"))
+async def cb_nav(client: Client, query: CallbackQuery):
+    if not query.from_user or not query.message:
+        return
+    action = query.data.split("_", 1)[1]
+    chat_id = query.message.chat.id
+    msg_id = query.message.id
+
+    if action == "close":
+        _PANEL_NAV_STACK.pop((chat_id, msg_id), None)
+        uid = query.from_user.id
+        text, markup = await _build_main_panel(client, uid, query.from_user.mention)
+        await _safe_edit_panel(query, text, markup, toast="Returned to main menu")
+        await send_log(client, "<b>🖱️ Button Click:</b> Close → Main Menu", user=query.from_user, message=query.message)
+        return
+
+    prev_key = _pop_nav(chat_id, msg_id)
+    text, markup = await _build_panel(client, query.from_user.id, query.from_user.mention, prev_key)
+    await _safe_edit_panel(query, text, markup)
+    await send_log(
+        client,
+        f"<b>🖱️ Button Click:</b> Back → <code>{html.escape(prev_key)}</code>",
+        user=query.from_user,
+        message=query.message,
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^panel_(help|sub|admin)$"))
+async def cb_panel_switch(client: Client, query: CallbackQuery):
+    if not query.from_user or not query.message:
+        return
+    panel_key = query.data.split("_", 1)[1]
+    if panel_key == "admin" and not await is_admin(query.from_user.id):
+        await query.answer("Admin only.", show_alert=True)
+        return
+    _push_nav(query.message.chat.id, query.message.id, panel_key)
+    text, markup = await _build_panel(client, query.from_user.id, query.from_user.mention, panel_key)
+    await _safe_edit_panel(query, text, markup)
+    await send_log(
+        client,
+        f"<b>🖱️ Button Click:</b> Panel → <code>{html.escape(panel_key)}</code>",
+        user=query.from_user,
+        message=query.message,
+    )
 
 
 # ----------------- ADMIN, MODE & SUBSCRIPTION COMMANDS -----------------
 
-def admin_panel_markup(mode: str = "user") -> InlineKeyboardMarkup:
+def admin_panel_markup(mode: str = "user", include_back: bool = True) -> InlineKeyboardMarkup:
     user_lbl = ("✓ " if mode == "user" else "") + "Mode: User Session"
     anon_lbl = ("✓ " if mode == "bot_anon" else "") + "Mode: Anonymous Bot"
     return InlineKeyboardMarkup(
@@ -532,6 +1025,7 @@ def admin_panel_markup(mode: str = "user") -> InlineKeyboardMarkup:
                 InlineKeyboardButton(user_lbl, callback_data="fwdmode_user"),
                 InlineKeyboardButton(anon_lbl, callback_data="fwdmode_bot_anon"),
             ],
+            _nav_row(include_back=include_back),
         ]
     )
 
@@ -541,7 +1035,7 @@ async def fwdmode_cmd(client: Client, message: Message):
     if not message.from_user or not await is_admin(message.from_user.id):
         return
     mode = await get_forward_mode()
-    await safe_tg_call(
+    sent = await safe_tg_call(
         lambda: client.send_message(
             chat_id=message.chat.id,
             text=(
@@ -550,12 +1044,15 @@ async def fwdmode_cmd(client: Client, message: Message):
                 "• <b>user:</b> Uses logged-in session (<code>acc</code>) for private/restricted chats.\n"
                 "• <b>bot_anon:</b> Uses bot client (<code>client</code>) as forwarder in groups where permitted."
             ),
-            reply_markup=admin_panel_markup(mode),
+            reply_markup=admin_panel_markup(mode, include_back=False),
             reply_to_message_id=message.id,
             parse_mode=enums.ParseMode.HTML,
         ),
         label="fwdmode_cmd",
     )
+    if sent:
+        _PANEL_NAV_STACK[(sent.chat.id, sent.id)] = ["main", "admin"]
+    await send_log(client, f"<b>⚙️ /fwdmode Viewed</b> (<code>{mode}</code>)", user=message.from_user, message=message)
 
 
 @Client.on_callback_query(filters.regex(r"^fwdmode_(user|bot_anon)$"))
@@ -567,12 +1064,12 @@ async def cb_fwdmode(client: Client, query: CallbackQuery):
     await set_forward_mode(new_mode)
     await send_log(
         client,
-        f"<b>⚙️ Forwarding Mode Changed</b>\n"
-        f"• <b>Admin:</b> <code>{query.from_user.id}</code>\n"
-        f"• <b>New Mode:</b> <code>{new_mode}</code>",
+        f"<b>⚙️ Forwarding Mode Changed</b>\n• <b>New Mode:</b> <code>{new_mode}</code>",
+        user=query.from_user,
+        message=query.message,
     )
     try:
-        await query.message.edit_reply_markup(reply_markup=admin_panel_markup(new_mode))
+        await query.message.edit_reply_markup(reply_markup=admin_panel_markup(new_mode, include_back=True))
     except Exception:
         pass
     await query.answer(f"Mode set to {new_mode}", show_alert=True)
@@ -582,31 +1079,21 @@ async def cb_fwdmode(client: Client, query: CallbackQuery):
 async def admin_panel_cmd(client: Client, message: Message):
     if not message.from_user or not await is_admin(message.from_user.id):
         return
-    mode = await get_forward_mode()
-    text = (
-        "<b>🛠️ Admin Control Panel</b>\n\n"
-        f"<b>Forwarding Mode:</b> <code>{mode}</code> (<code>/fwdmode</code>)\n"
-        "<b>User Breakdown:</b> <code>/users</code>\n"
-        "<b>Search Users:</b> <code>/finduser &lt;id | name | @username&gt;</code>\n\n"
-        "<b>Subscription Commands:</b>\n"
-        "• <code>/addsub &lt;user_id&gt; &lt;days&gt;</code>\n"
-        "• <code>/removesub &lt;user_id&gt;</code>\n"
-        "• <code>/checksub [user_id]</code>\n\n"
-        "<b>Admin &amp; Broadcast Commands:</b>\n"
-        "• <code>/addadmin &lt;user_id&gt;</code>\n"
-        "• <code>/deladmin &lt;user_id&gt;</code>\n"
-        "• Reply to a post and send <code>/broadcast</code>"
-    )
-    await safe_tg_call(
+    uid = message.from_user.id
+    text, markup = await _build_panel(client, uid, message.from_user.mention, "admin")
+    sent = await safe_tg_call(
         lambda: client.send_message(
             chat_id=message.chat.id,
             text=text,
-            reply_markup=admin_panel_markup(mode),
+            reply_markup=markup,
             reply_to_message_id=message.id,
             parse_mode=enums.ParseMode.HTML,
         ),
         label="admin_panel",
     )
+    if sent:
+        _PANEL_NAV_STACK[(sent.chat.id, sent.id)] = ["main", "admin"]
+    await send_log(client, "<b>🛠️ /admin Panel Opened</b>", user=message.from_user, message=message)
 
 
 @Client.on_message(filters.command(["finduser"]))
@@ -647,12 +1134,8 @@ async def find_user_cmd(client: Client, message: Message):
             f"  Quick: <code>/addsub {u['id']} 30</code>"
         )
 
-    text = (
-        f"<b>🔍 Search Results for</b> <code>{html.escape(query_str)}</code> "
-        f"(<b>{len(results)}</b>)\n\n" + "\n\n".join(blocks)
-    )
-    if len(text) > 4000:
-        text = text[:3950] + "\n\n<i>Truncated. Narrow your search query.</i>"
+    header = f"<b>🔍 Search Results for</b> <code>{html.escape(query_str)}</code> (<b>{len(results)}</b>)\n\n"
+    text = _truncate_html_lines(header, blocks, limit=3900)
 
     await safe_tg_call(
         lambda: client.send_message(
@@ -663,6 +1146,12 @@ async def find_user_cmd(client: Client, message: Message):
         ),
         label="finduser",
     )
+    await send_log(
+        client,
+        f"<b>🔍 /finduser Query:</b> <code>{html.escape(query_str)}</code> (matches: <code>{len(results)}</code>)",
+        user=message.from_user,
+        message=message,
+    )
 
 
 @Client.on_callback_query(filters.regex(r"^adm_(active|stats|list|sub_list)$"))
@@ -671,78 +1160,21 @@ async def cb_admin_panel(client: Client, query: CallbackQuery):
         await query.answer("Admin only.", show_alert=True)
         return
 
-    action = query.data.split("_", 1)[1]
-    mode = await get_forward_mode()
-    stats = await get_user_breakdown()
-
-    if action == "active":
-        text = (
-            f"<b>🟢 Active Users ({ACTIVE_USER_DAYS}d window)</b>\n\n"
-            f"• <b>Active Users:</b> <code>{stats['active']}</code>\n"
-            f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
-            f"• <b>One-Time Only:</b> <code>{stats['one_time']}</code>\n"
-            f"• <b>Total Registered Users:</b> <code>{stats['total']}</code>"
-        )
-        await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
-        )
-        await query.answer(f"Active ({ACTIVE_USER_DAYS}d): {stats['active']}")
-
-    elif action == "stats":
-        subs = await db.count_active_subscriptions()
-        text = (
-            "<b>📊 Bot Statistics</b>\n\n"
-            f"• <b>Total Users:</b> <code>{stats['total']}</code>\n"
-            f"• <b>Active Users ({ACTIVE_USER_DAYS}d):</b> <code>{stats['active']}</code>\n"
-            f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
-            f"• <b>One-Time Only:</b> <code>{stats['one_time']}</code>\n"
-            f"• <b>Active Subscriptions:</b> <code>{subs}</code>\n"
-            f"• <b>Forward Mode:</b> <code>{mode}</code>"
-        )
-        await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
-        )
-        await query.answer()
-
-    elif action == "sub_list":
-        subs = (
-            await db.get_subscribed_users_list(limit=60)
-            if hasattr(db, "get_subscribed_users_list")
-            else []
-        )
-        if not subs:
-            lines = "• No active subscriptions right now."
-        else:
-            rows = []
-            for s in subs:
-                uname = f" (@{html.escape(s['username'])})" if s.get("username") else ""
-                exp_str = s["expires_at"].strftime("%Y-%m-%d")
-                rows.append(
-                    f"• <code>{s['id']}</code> — {html.escape(s['name'])}{uname} (exp <code>{exp_str}</code>)"
-                )
-            lines = "\n".join(rows)
-        text = (
-            f"<b>💳 Subscribed Users ({len(subs)})</b>\n\n"
-            f"{lines}\n\n"
-            "<i>Search unsubscribed/any user:</i> <code>/finduser &lt;id | name | @username&gt;</code>"
-        )
-        if len(text) > 4000:
-            text = text[:3950] + "\n\n<i>Truncated.</i>"
-        await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
-        )
-        await query.answer()
-
-    elif action == "list":
-        db_admins = await db.get_db_admins()
-        cfg_admins = [int(x) for x in CONFIG_ADMINS if str(x).lstrip("-").isdigit()]
-        all_admins = sorted(set(cfg_admins + db_admins))
-        lines = "\n".join(f"• <code>{aid}</code>" for aid in all_admins) or "• None"
-        text = f"<b>🛡️ Admins (Unlimited Access)</b>\n\n{lines}"
-        await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
-        )
-        await query.answer()
+    panel_key = query.data
+    if query.message:
+        _push_nav(query.message.chat.id, query.message.id, panel_key)
+    text, markup = await _build_panel(client, query.from_user.id, query.from_user.mention, panel_key)
+    toast = None
+    if panel_key == "adm_active":
+        stats = await get_user_breakdown()
+        toast = f"Active ({ACTIVE_USER_DAYS}d): {stats['active']}"
+    await _safe_edit_panel(query, text, markup, toast=toast)
+    await send_log(
+        client,
+        f"<b>🖱️ Admin Button Click:</b> <code>{html.escape(panel_key)}</code>",
+        user=query.from_user,
+        message=query.message,
+    )
 
 
 @Client.on_message(filters.command(["addsub"]))
@@ -765,11 +1197,9 @@ async def add_sub_cmd(client: Client, message: Message):
     )
     await send_log(
         client,
-        f"<b>💳 Subscription Granted</b>\n"
-        f"• <b>User ID:</b> <code>{target_id}</code>\n"
-        f"• <b>Days:</b> <code>{days}</code>\n"
-        f"• <b>Expires:</b> <code>{exp_str}</code>\n"
-        f"• <b>By Admin:</b> <code>{message.from_user.id}</code>",
+        f"<b>💳 Subscription Granted</b>\n• <b>Target ID:</b> <code>{target_id}</code>\n• <b>Days:</b> <code>{days}</code>\n• <b>Expires:</b> <code>{exp_str}</code>",
+        user=message.from_user,
+        message=message,
     )
 
 
@@ -786,9 +1216,9 @@ async def remove_sub_cmd(client: Client, message: Message):
     await message.reply_text(f"🗑️ Subscription removed for `{target_id}`.")
     await send_log(
         client,
-        f"<b>🗑️ Subscription Removed</b>\n"
-        f"• <b>User ID:</b> <code>{target_id}</code>\n"
-        f"• <b>By Admin:</b> <code>{message.from_user.id}</code>",
+        f"<b>🗑️ Subscription Removed</b>\n• <b>Target ID:</b> <code>{target_id}</code>",
+        user=message.from_user,
+        message=message,
     )
 
 
@@ -811,6 +1241,12 @@ async def check_sub_cmd(client: Client, message: Message):
         )
     else:
         await message.reply_text(f"User `{target_id}` has **no active subscription**.")
+    await send_log(
+        client,
+        f"<b>💳 /checksub</b> → Target: <code>{target_id}</code> (<code>{role}</code>)",
+        user=message.from_user,
+        message=message,
+    )
 
 
 @Client.on_message(filters.command(["addadmin"]))
@@ -826,9 +1262,9 @@ async def add_admin_cmd(client: Client, message: Message):
     await message.reply_text(f"🛡️ Promoted `{target_id}` to Admin (unlimited access).")
     await send_log(
         client,
-        f"<b>🛡️ Admin Promoted</b>\n"
-        f"• <b>New Admin ID:</b> <code>{target_id}</code>\n"
-        f"• <b>Promoted By:</b> <code>{message.from_user.id}</code>",
+        f"<b>🛡️ Admin Promoted</b>\n• <b>New Admin ID:</b> <code>{target_id}</code>",
+        user=message.from_user,
+        message=message,
     )
 
 
@@ -845,9 +1281,9 @@ async def del_admin_cmd(client: Client, message: Message):
     await message.reply_text(f"⬇️ Removed `{target_id}` from database admins.")
     await send_log(
         client,
-        f"<b>⬇️ Admin Demoted</b>\n"
-        f"• <b>User ID:</b> <code>{target_id}</code>\n"
-        f"• <b>By Admin:</b> <code>{message.from_user.id}</code>",
+        f"<b>⬇️ Admin Demoted</b>\n• <b>Target ID:</b> <code>{target_id}</code>",
+        user=message.from_user,
+        message=message,
     )
 
 
@@ -906,11 +1342,9 @@ async def broadcast_cmd(client: Client, message: Message):
 
     await send_log(
         client,
-        f"<b>📢 Broadcast Completed</b>\n"
-        f"• <b>Admin:</b> <code>{message.from_user.id}</code>\n"
-        f"• <b>Total:</b> <code>{total}</code>\n"
-        f"• <b>Sent:</b> <code>{sent}</code>\n"
-        f"• <b>Failed:</b> <code>{failed}</code>",
+        f"<b>📢 Broadcast Completed</b>\n• <b>Total:</b> <code>{total}</code>\n• <b>Sent:</b> <code>{sent}</code>\n• <b>Failed:</b> <code>{failed}</code>",
+        user=message.from_user,
+        message=message,
     )
 
 
@@ -926,6 +1360,16 @@ async def save(client: Client, message: Message):
     user_id = message.from_user.id
     first_name = message.from_user.first_name or "User"
     await record_activity(user_id, first_name, username=message.from_user.username, is_task=True)
+
+    preview = message.text.strip().replace("\n", " ")
+    if len(preview) > 300:
+        preview = preview[:300] + "..."
+    await send_log(
+        client,
+        f"<b>✉️ Message Sent to Bot</b>\n• <b>Text:</b> <code>{html.escape(preview)}</code>",
+        user=message.from_user,
+        message=message,
+    )
 
     allowed, _, _ = await check_user_access(user_id)
     if not allowed:
@@ -1016,11 +1460,9 @@ async def save(client: Client, message: Message):
         batch_temp.IS_BATCH[user_id] = False
         await send_log(
             client,
-            f"<b>📥 Batch Task Started</b>\n"
-            f"• <b>User:</b> <code>{user_id}</code> ({html.escape(first_name)})\n"
-            f"• <b>Destination:</b> {_fmt_chat(message.chat)}\n"
-            f"• <b>Mode:</b> <code>{mode}</code>\n"
-            f"• <b>Range:</b> <code>{fromID} - {toID}</code>",
+            f"<b>📥 Batch Task Started</b>\n• <b>Destination:</b> {_fmt_chat(message.chat)}\n• <b>Mode:</b> <code>{mode}</code>\n• <b>Range:</b> <code>{fromID} - {toID}</code>",
+            user=message.from_user,
+            message=message,
         )
         try:
             for msgid in range(fromID, toID + 1):
@@ -1037,7 +1479,9 @@ async def save(client: Client, message: Message):
                         print(f"[handle_private /c/ error] {e}")
                         await send_log(
                             client,
-                            f"<b>⚠️ Task Error (/c/)</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                            f"<b>⚠️ Task Error (/c/)</b>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                            user=message.from_user,
+                            message=message,
                         )
                         if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
                             try:
@@ -1062,7 +1506,9 @@ async def save(client: Client, message: Message):
                         print(f"[handle_private /b/ error] {e}")
                         await send_log(
                             client,
-                            f"<b>⚠️ Task Error (/b/)</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                            f"<b>⚠️ Task Error (/b/)</b>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                            user=message.from_user,
+                            message=message,
                         )
                         if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
                             try:
@@ -1111,14 +1557,9 @@ async def save(client: Client, message: Message):
                         )
                         await send_log(
                             client,
-                            f"<b>✅ Forwarded (Public)</b>\n"
-                            f"• <b>User:</b> <code>{user_id}</code>\n"
-                            f"• <b>From:</b> {_fmt_chat(msg.chat or username)} (msg <code>{msgid}</code>)\n"
-                            f"• <b>To:</b> {_fmt_chat(message.chat)}\n"
-                            f"• <b>Mode:</b> <code>{mode}</code>\n"
-                            f"• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n"
-                            f"• <b>Size:</b> <code>{_human_size(fsize)}</code>\n"
-                            f"• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                            f"<b>✅ Forwarded (Public)</b>\n• <b>From:</b> {_fmt_chat(msg.chat or username)} (msg <code>{msgid}</code>)\n• <b>To:</b> {_fmt_chat(message.chat)}\n• <b>Mode:</b> <code>{mode}</code>\n• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                            user=message.from_user,
+                            message=message,
                         )
                     except Exception:
                         try:
@@ -1127,7 +1568,9 @@ async def save(client: Client, message: Message):
                             print(f"[public fallback error] {e}")
                             await send_log(
                                 client,
-                                f"<b>⚠️ Task Error (public)</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                                f"<b>⚠️ Task Error (public)</b>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                                user=message.from_user,
+                                message=message,
                             )
                             if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
                                 try:
@@ -1196,13 +1639,9 @@ async def handle_private(
             )
             await send_log(
                 client,
-                f"<b>✅ Forwarded (bot_anon)</b>\n"
-                f"• <b>User:</b> <code>{user_id}</code>\n"
-                f"• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n"
-                f"• <b>To:</b> {dst_label}\n"
-                f"• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n"
-                f"• <b>Size:</b> <code>{_human_size(fsize)}</code>\n"
-                f"• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                f"<b>✅ Forwarded (bot_anon)</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                user=message.from_user,
+                message=message,
             )
             return
         except Exception:
@@ -1222,17 +1661,17 @@ async def handle_private(
             )
             await send_log(
                 client,
-                f"<b>✅ Sent Text</b>\n"
-                f"• <b>User:</b> <code>{user_id}</code>\n"
-                f"• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n"
-                f"• <b>To:</b> {dst_label}\n"
-                f"• <b>Size:</b> <code>{_human_size(fsize)}</code>",
+                f"<b>✅ Sent Text</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Size:</b> <code>{_human_size(fsize)}</code>",
+                user=message.from_user,
+                message=message,
             )
         except Exception as e:
             print(f"[send text error] {e}")
             await send_log(
                 client,
-                f"<b>⚠️ Text Failed</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                f"<b>⚠️ Text Failed</b>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                user=message.from_user,
+                message=message,
             )
             if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
                 try:
@@ -1275,11 +1714,9 @@ async def handle_private(
             print(f"[download_media error] {e}")
             await send_log(
                 client,
-                f"<b>❌ Download Failed</b>\n"
-                f"• <b>User:</b> <code>{user_id}</code>\n"
-                f"• <b>From:</b> {src_label} → <b>To:</b> {dst_label}\n"
-                f"• <b>File:</b> <code>{html.escape(fname)}</code> (<code>{_human_size(fsize)}</code>)\n"
-                f"• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                f"<b>❌ Download Failed</b>\n• <b>From:</b> {src_label} → <b>To:</b> {dst_label}\n• <b>File:</b> <code>{html.escape(fname)}</code> (<code>{_human_size(fsize)}</code>)\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                user=message.from_user,
+                message=message,
             )
             if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
                 try:
@@ -1392,24 +1829,17 @@ async def handle_private(
             await safe_tg_call(_upload, retries=6, label=f"upload_{msg_type.lower()}")
             await send_log(
                 client,
-                f"<b>✅ Forwarded ({mode})</b>\n"
-                f"• <b>User:</b> <code>{user_id}</code>\n"
-                f"• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n"
-                f"• <b>To:</b> {dst_label}\n"
-                f"• <b>Type:</b> <code>{mtype}</code>\n"
-                f"• <b>File:</b> <code>{html.escape(fname)}</code>\n"
-                f"• <b>Size:</b> <code>{_human_size(fsize)}</code>\n"
-                f"• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                f"<b>✅ Forwarded ({mode})</b>\n• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n• <b>To:</b> {dst_label}\n• <b>Type:</b> <code>{mtype}</code>\n• <b>File:</b> <code>{html.escape(fname)}</code>\n• <b>Size:</b> <code>{_human_size(fsize)}</code>\n• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+                user=message.from_user,
+                message=message,
             )
         except Exception as e:
             print(f"[upload {msg_type.lower()} error] {e}")
             await send_log(
                 client,
-                f"<b>❌ Upload Failed ({mode})</b>\n"
-                f"• <b>User:</b> <code>{user_id}</code>\n"
-                f"• <b>From:</b> {src_label} → <b>To:</b> {dst_label}\n"
-                f"• <b>File:</b> <code>{html.escape(fname)}</code> (<code>{_human_size(fsize)}</code>)\n"
-                f"• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                f"<b>❌ Upload Failed ({mode})</b>\n• <b>From:</b> {src_label} → <b>To:</b> {dst_label}\n• <b>File:</b> <code>{html.escape(fname)}</code> (<code>{_human_size(fsize)}</code>)\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+                user=message.from_user,
+                message=message,
             )
             if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
                 try:
