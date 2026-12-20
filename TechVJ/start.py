@@ -296,7 +296,7 @@ def subscription_window_markup() -> InlineKeyboardMarkup:
         [
             [
                 InlineKeyboardButton("💳 Check My Status", callback_data="sub_status"),
-                InlineKeyboardButton("📩 Contact Admin", url="https://t.me/kingvj01"),
+                InlineKeyboardButton("📩 Contact Admin", url="https://t.me/Helping_sos_bot"),
             ]
         ]
     )
