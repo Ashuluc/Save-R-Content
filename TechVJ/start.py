@@ -404,7 +404,7 @@ async def send_start(client: Client, message: Message):
     buttons = [
         [InlineKeyboardButton("❣️ Developer", url="https://t.me/kingvj01")],
         [
-            InlineKeyboardButton("🔍 sᴜᴘᴘᴏʀᴛ ɢʀᴏᴜᴘ", url="https://t.me/vj_bot_disscussion"),
+            InlineKeyboardButton("🔍 Admin sᴜᴘᴘᴏʀᴛ", url="https://t.me/Helping_sos_bot"),
             InlineKeyboardButton("🤖 ᴜᴘᴅᴀᴛᴇ ᴄʜᴀɴɴᴇʟ", url="https://t.me/vj_bots"),
         ],
     ]
