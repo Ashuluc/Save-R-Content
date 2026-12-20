@@ -52,6 +52,10 @@ class batch_temp(object):
     IS_BATCH = {}
 
 
+_RUNTIME_FORWARD_MODE = "user"  # "user" | "bot_anon"
+_RUNTIME_USER_ACTIVITY = {}
+
+
 def _safe_remove(path: str | None):
     if path and os.path.exists(path):
         try:
@@ -61,7 +65,7 @@ def _safe_remove(path: str | None):
 
 
 def _human_size(num_bytes: int) -> str:
-    size = float(max(num_bytes, 0))
+    size = float(max(num_bytes or 0, 0))
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024.0 or unit == "TB":
             return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
@@ -87,18 +91,176 @@ def _make_bar(pct: float, length: int = 10) -> str:
     return "■" * filled + "□" * (length - filled)
 
 
+async def safe_tg_call(coro_factory, retries: int = 6, label: str = "tg"):
+    for attempt in range(1, retries + 1):
+        try:
+            return await coro_factory()
+        except FloodWait as fw:
+            wait_s = int(getattr(fw, "value", None) or getattr(fw, "x", 15))
+            sleep_for = wait_s + 2
+            print(f"[FloodWait] {label} attempt {attempt}/{retries} sleeping {sleep_for}s")
+            await asyncio.sleep(sleep_for)
+    raise RuntimeError(f"Exceeded FloodWait retries for {label}")
+
+
 async def send_log(client: Client, text: str):
     if not LOG_CHANNEL:
         return
     try:
-        await client.send_message(
-            int(LOG_CHANNEL),
-            text,
-            parse_mode=enums.ParseMode.HTML,
-            disable_web_page_preview=True,
+        await safe_tg_call(
+            lambda: client.send_message(
+                int(LOG_CHANNEL),
+                text,
+                parse_mode=enums.ParseMode.HTML,
+                disable_web_page_preview=True,
+            ),
+            retries=4,
+            label="send_log",
         )
     except Exception as e:
         print(f"[log channel error] {e}")
+
+
+def _extract_media_meta(msg: Message) -> tuple[str, str, int]:
+    if getattr(msg, "document", None):
+        d = msg.document
+        return "Document", d.file_name or "document", int(getattr(d, "file_size", 0) or 0)
+    if getattr(msg, "video", None):
+        v = msg.video
+        return "Video", v.file_name or "video.mp4", int(getattr(v, "file_size", 0) or 0)
+    if getattr(msg, "animation", None):
+        a = msg.animation
+        return "Animation", a.file_name or "animation.mp4", int(getattr(a, "file_size", 0) or 0)
+    if getattr(msg, "audio", None):
+        au = msg.audio
+        return "Audio", au.file_name or "audio.mp3", int(getattr(au, "file_size", 0) or 0)
+    if getattr(msg, "voice", None):
+        vo = msg.voice
+        return "Voice", "voice.ogg", int(getattr(vo, "file_size", 0) or 0)
+    if getattr(msg, "photo", None):
+        p = msg.photo
+        return "Photo", "photo.jpg", int(getattr(p, "file_size", 0) or 0)
+    if getattr(msg, "sticker", None):
+        s = msg.sticker
+        return "Sticker", s.file_unique_id or "sticker", int(getattr(s, "file_size", 0) or 0)
+    if getattr(msg, "text", None):
+        txt = msg.text or ""
+        return "Text", "text_message", len(txt.encode("utf-8"))
+    return "Unknown", "n/a", 0
+
+
+def _fmt_chat(chat_obj_or_id) -> str:
+    if isinstance(chat_obj_or_id, pyrogram.types.Chat):
+        title = (
+            chat_obj_or_id.title
+            or chat_obj_or_id.first_name
+            or chat_obj_or_id.username
+            or "chat"
+        )
+        return f"{html.escape(title)} (<code>{chat_obj_or_id.id}</code>)"
+    return f"<code>{html.escape(str(chat_obj_or_id))}</code>"
+
+
+async def record_activity(user_id: int, fname: str = "User", is_task: bool = False):
+    now = time.time()
+    rec = _RUNTIME_USER_ACTIVITY.setdefault(
+        user_id, {"first_seen": now, "last_seen": now, "events": 0, "tasks": 0}
+    )
+    rec["last_seen"] = now
+    rec["events"] += 1
+    if is_task:
+        rec["tasks"] += 1
+    try:
+        await db.touch_user(user_id, fname)
+    except Exception:
+        pass
+    if hasattr(db, "record_user_event"):
+        try:
+            await db.record_user_event(user_id, is_task=is_task)
+        except Exception:
+            pass
+
+
+async def get_user_breakdown() -> dict:
+    now = time.time()
+    active_window = int(ACTIVE_USER_DAYS) * 86400
+
+    if hasattr(db, "get_user_stats_breakdown"):
+        try:
+            stats = await db.get_user_stats_breakdown(int(ACTIVE_USER_DAYS))
+            if isinstance(stats, dict) and "total" in stats:
+                return stats
+        except Exception:
+            pass
+
+    docs = []
+    try:
+        cursor = db.get_all_users()
+        if hasattr(cursor, "__await__"):
+            cursor = await cursor
+        async for u in cursor:
+            docs.append(u)
+    except Exception:
+        pass
+
+    total = len(docs) if docs else len(_RUNTIME_USER_ACTIVITY)
+    active = 0
+    inactive = 0
+    one_time = 0
+
+    for u in docs:
+        uid = u.get("id") or u.get("_id")
+        mem = _RUNTIME_USER_ACTIVITY.get(uid, {})
+        last_seen = u.get("last_seen") or mem.get("last_seen") or u.get("first_seen") or now
+        if isinstance(last_seen, datetime):
+            last_seen = last_seen.timestamp()
+        events = u.get("events", mem.get("events", 1))
+        if (now - float(last_seen)) <= active_window:
+            active += 1
+        else:
+            inactive += 1
+        if int(events or 1) <= 1:
+            one_time += 1
+
+    if not docs and _RUNTIME_USER_ACTIVITY:
+        for mem in _RUNTIME_USER_ACTIVITY.values():
+            if (now - mem["last_seen"]) <= active_window:
+                active += 1
+            else:
+                inactive += 1
+            if mem["events"] <= 1:
+                one_time += 1
+
+    return {
+        "total": total,
+        "active": active,
+        "inactive": inactive,
+        "one_time": one_time,
+    }
+
+
+async def get_forward_mode() -> str:
+    global _RUNTIME_FORWARD_MODE
+    if hasattr(db, "get_setting"):
+        try:
+            val = await db.get_setting("forward_mode")
+            if val in ("user", "bot_anon"):
+                _RUNTIME_FORWARD_MODE = val
+                return val
+        except Exception:
+            pass
+    return _RUNTIME_FORWARD_MODE
+
+
+async def set_forward_mode(mode: str):
+    global _RUNTIME_FORWARD_MODE
+    mode = "bot_anon" if mode == "bot_anon" else "user"
+    _RUNTIME_FORWARD_MODE = mode
+    if hasattr(db, "set_setting"):
+        try:
+            await db.set_setting("forward_mode", mode)
+        except Exception:
+            pass
 
 
 async def is_admin(user_id: int) -> bool:
@@ -141,12 +303,15 @@ async def send_subscription_window(client: Client, chat_id: int, reply_to_id: in
         "• <b>Subscribers:</b> Active plan required\n\n"
         "Contact an admin to activate or renew your subscription."
     )
-    await client.send_message(
-        chat_id=chat_id,
-        text=text,
-        reply_markup=subscription_window_markup(),
-        reply_to_message_id=reply_to_id,
-        parse_mode=enums.ParseMode.HTML,
+    await safe_tg_call(
+        lambda: client.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=subscription_window_markup(),
+            reply_to_message_id=reply_to_id,
+            parse_mode=enums.ParseMode.HTML,
+        ),
+        label="sub_window",
     )
 
 
@@ -172,7 +337,7 @@ async def progress(current: int, total: int, status_msg: Message, stage: str, st
     speed_text = f"{_human_size(int(speed))}/s" if speed > 0 else "0 B/s"
 
     is_done = current >= total
-    if not is_done and last_time is not None and (now - last_time) < 2.5:
+    if not is_done and last_time is not None and (now - last_time) < 4.0:
         return
 
     state["last_time"] = now
@@ -188,7 +353,7 @@ async def progress(current: int, total: int, status_msg: Message, stage: str, st
     try:
         await status_msg.edit_text(text)
     except FloodWait as fw:
-        await asyncio.sleep(fw.value + 1)
+        await asyncio.sleep(int(getattr(fw, "value", 5)) + 2)
     except Exception:
         pass
 
@@ -205,9 +370,9 @@ async def send_start(client: Client, message: Message):
         is_new = not await db.is_user_exist(uid)
         if is_new:
             await db.add_user(uid, fname)
-        await db.touch_user(uid, fname)
     except Exception as e:
         print(f"[start db error] {e}")
+    await record_activity(uid, fname, is_task=False)
 
     if is_new:
         await send_log(
@@ -236,31 +401,73 @@ async def send_start(client: Client, message: Message):
         buttons.insert(0, [InlineKeyboardButton("🔒 Subscription Info", callback_data="sub_status")])
 
     reply_markup = InlineKeyboardMarkup(buttons)
-    await client.send_message(
-        chat_id=message.chat.id,
-        text=(
-            f"<b>👋 Hi {message.from_user.mention}, I am Save Restricted Content Bot, "
-            f"I can send you restricted content by its post link.\n\n"
-            f"{access_line}\n"
-            f"For downloading restricted content /login first.\n\n"
-            f"Know how to use bot by - /help</b>"
+    await safe_tg_call(
+        lambda: client.send_message(
+            chat_id=message.chat.id,
+            text=(
+                f"<b>👋 Hi {message.from_user.mention}, I am Save Restricted Content Bot, "
+                f"I can send you restricted content by its post link.\n\n"
+                f"{access_line}\n"
+                f"For downloading restricted content /login first.\n\n"
+                f"Know how to use bot by - /help</b>"
+            ),
+            reply_markup=reply_markup,
+            reply_to_message_id=message.id,
+            parse_mode=enums.ParseMode.HTML,
         ),
-        reply_markup=reply_markup,
-        reply_to_message_id=message.id,
-        parse_mode=enums.ParseMode.HTML,
+        label="start",
+    )
+
+
+@Client.on_message(filters.command(["users"]))
+async def users_cmd(client: Client, message: Message):
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    await record_activity(uid, message.from_user.first_name or "User", is_task=False)
+    stats = await get_user_breakdown()
+
+    if not await is_admin(uid):
+        await safe_tg_call(
+            lambda: client.send_message(
+                message.chat.id,
+                f"👥 <b>Total Bot Users:</b> <code>{stats['total']}</code>",
+                reply_to_message_id=message.id,
+                parse_mode=enums.ParseMode.HTML,
+            ),
+            label="users_non_admin",
+        )
+        return
+
+    mode = await get_forward_mode()
+    text = (
+        f"<b>📊 Bot Users Breakdown ({ACTIVE_USER_DAYS}d active window)</b>\n\n"
+        f"• <b>Total Users:</b> <code>{stats['total']}</code>\n"
+        f"• <b>Active Users:</b> <code>{stats['active']}</code>\n"
+        f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
+        f"• <b>One-Time Only (≤1 use):</b> <code>{stats['one_time']}</code>\n"
+        f"• <b>Forward Mode:</b> <code>{mode}</code>"
+    )
+    await safe_tg_call(
+        lambda: client.send_message(
+            message.chat.id,
+            text,
+            reply_to_message_id=message.id,
+            parse_mode=enums.ParseMode.HTML,
+        ),
+        label="users_admin",
     )
 
 
 @Client.on_message(filters.command(["help"]))
 async def send_help(client: Client, message: Message):
     if message.from_user:
-        try:
-            await db.touch_user(message.from_user.id, message.from_user.first_name or "User")
-        except Exception:
-            pass
-    await client.send_message(
-        chat_id=message.chat.id,
-        text=f"{HELP_TXT}",
+        await record_activity(
+            message.from_user.id, message.from_user.first_name or "User", is_task=False
+        )
+    await safe_tg_call(
+        lambda: client.send_message(chat_id=message.chat.id, text=f"{HELP_TXT}"),
+        label="help",
     )
 
 
@@ -269,9 +476,9 @@ async def send_cancel(client: Client, message: Message):
     if not message.from_user:
         return
     batch_temp.IS_BATCH[message.from_user.id] = True
-    await client.send_message(
-        chat_id=message.chat.id,
-        text="**Batch Successfully Cancelled.**",
+    await safe_tg_call(
+        lambda: client.send_message(chat_id=message.chat.id, text="**Batch Successfully Cancelled.**"),
+        label="cancel",
     )
 
 
@@ -290,14 +497,20 @@ async def cb_sub_status(client: Client, query: CallbackQuery):
     await query.answer(msg, show_alert=True)
 
 
-# ----------------- ADMIN & SUBSCRIPTION COMMANDS -----------------
+# ----------------- ADMIN, MODE & SUBSCRIPTION COMMANDS -----------------
 
-def admin_panel_markup() -> InlineKeyboardMarkup:
+def admin_panel_markup(mode: str = "user") -> InlineKeyboardMarkup:
+    user_lbl = ("✓ " if mode == "user" else "") + "Mode: User Session"
+    anon_lbl = ("✓ " if mode == "bot_anon" else "") + "Mode: Anonymous Bot"
     return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("🟢 Active Users", callback_data="adm_active"),
                 InlineKeyboardButton("📊 Stats", callback_data="adm_stats"),
+            ],
+            [
+                InlineKeyboardButton(user_lbl, callback_data="fwdmode_user"),
+                InlineKeyboardButton(anon_lbl, callback_data="fwdmode_bot_anon"),
             ],
             [
                 InlineKeyboardButton("🛡️ Admins List", callback_data="adm_list"),
@@ -306,12 +519,57 @@ def admin_panel_markup() -> InlineKeyboardMarkup:
     )
 
 
+@Client.on_message(filters.command(["fwdmode"]))
+async def fwdmode_cmd(client: Client, message: Message):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        return
+    mode = await get_forward_mode()
+    await safe_tg_call(
+        lambda: client.send_message(
+            chat_id=message.chat.id,
+            text=(
+                "<b>⚙️ Group Forwarding Mode</b>\n\n"
+                f"• <b>Current:</b> <code>{mode}</code>\n"
+                "• <b>user:</b> Uses logged-in session (<code>acc</code>) for private/restricted chats.\n"
+                "• <b>bot_anon:</b> Uses bot client (<code>client</code>) as forwarder in groups where permitted."
+            ),
+            reply_markup=admin_panel_markup(mode),
+            reply_to_message_id=message.id,
+            parse_mode=enums.ParseMode.HTML,
+        ),
+        label="fwdmode_cmd",
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^fwdmode_(user|bot_anon)$"))
+async def cb_fwdmode(client: Client, query: CallbackQuery):
+    if not query.from_user or not await is_admin(query.from_user.id):
+        await query.answer("Admin only.", show_alert=True)
+        return
+    new_mode = query.data.split("_", 1)[1]
+    await set_forward_mode(new_mode)
+    await send_log(
+        client,
+        f"<b>⚙️ Forwarding Mode Changed</b>\n"
+        f"• <b>Admin:</b> <code>{query.from_user.id}</code>\n"
+        f"• <b>New Mode:</b> <code>{new_mode}</code>",
+    )
+    try:
+        await query.message.edit_reply_markup(reply_markup=admin_panel_markup(new_mode))
+    except Exception:
+        pass
+    await query.answer(f"Mode set to {new_mode}", show_alert=True)
+
+
 @Client.on_message(filters.command(["admin"]))
 async def admin_panel_cmd(client: Client, message: Message):
     if not message.from_user or not await is_admin(message.from_user.id):
         return
+    mode = await get_forward_mode()
     text = (
         "<b>🛠️ Admin Control Panel</b>\n\n"
+        f"<b>Forwarding Mode:</b> <code>{mode}</code> (<code>/fwdmode</code>)\n"
+        "<b>User Breakdown:</b> <code>/users</code>\n\n"
         "<b>Subscription Commands:</b>\n"
         "• <code>/addsub &lt;user_id&gt; &lt;days&gt;</code>\n"
         "• <code>/removesub &lt;user_id&gt;</code>\n"
@@ -321,12 +579,15 @@ async def admin_panel_cmd(client: Client, message: Message):
         "• <code>/deladmin &lt;user_id&gt;</code>\n"
         "• Reply to a post and send <code>/broadcast</code>"
     )
-    await client.send_message(
-        chat_id=message.chat.id,
-        text=text,
-        reply_markup=admin_panel_markup(),
-        reply_to_message_id=message.id,
-        parse_mode=enums.ParseMode.HTML,
+    await safe_tg_call(
+        lambda: client.send_message(
+            chat_id=message.chat.id,
+            text=text,
+            reply_markup=admin_panel_markup(mode),
+            reply_to_message_id=message.id,
+            parse_mode=enums.ParseMode.HTML,
+        ),
+        label="admin_panel",
     )
 
 
@@ -337,31 +598,35 @@ async def cb_admin_panel(client: Client, query: CallbackQuery):
         return
 
     action = query.data.split("_", 1)[1]
+    mode = await get_forward_mode()
+    stats = await get_user_breakdown()
+
     if action == "active":
-        total = await db.get_total_users_count()
-        active = await db.get_active_users_count(ACTIVE_USER_DAYS)
         text = (
             f"<b>🟢 Active Users ({ACTIVE_USER_DAYS}d window)</b>\n\n"
-            f"• <b>Active Users:</b> <code>{active}</code>\n"
-            f"• <b>Total Registered Users:</b> <code>{total}</code>"
+            f"• <b>Active Users:</b> <code>{stats['active']}</code>\n"
+            f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
+            f"• <b>One-Time Only:</b> <code>{stats['one_time']}</code>\n"
+            f"• <b>Total Registered Users:</b> <code>{stats['total']}</code>"
         )
         await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(), parse_mode=enums.ParseMode.HTML
+            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
         )
-        await query.answer(f"Active ({ACTIVE_USER_DAYS}d): {active}")
+        await query.answer(f"Active ({ACTIVE_USER_DAYS}d): {stats['active']}")
 
     elif action == "stats":
-        total = await db.get_total_users_count()
-        active = await db.get_active_users_count(ACTIVE_USER_DAYS)
         subs = await db.count_active_subscriptions()
         text = (
             "<b>📊 Bot Statistics</b>\n\n"
-            f"• <b>Total Users:</b> <code>{total}</code>\n"
-            f"• <b>Active Users ({ACTIVE_USER_DAYS}d):</b> <code>{active}</code>\n"
-            f"• <b>Active Subscriptions:</b> <code>{subs}</code>"
+            f"• <b>Total Users:</b> <code>{stats['total']}</code>\n"
+            f"• <b>Active Users ({ACTIVE_USER_DAYS}d):</b> <code>{stats['active']}</code>\n"
+            f"• <b>Inactive Users:</b> <code>{stats['inactive']}</code>\n"
+            f"• <b>One-Time Only:</b> <code>{stats['one_time']}</code>\n"
+            f"• <b>Active Subscriptions:</b> <code>{subs}</code>\n"
+            f"• <b>Forward Mode:</b> <code>{mode}</code>"
         )
         await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(), parse_mode=enums.ParseMode.HTML
+            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
         )
         await query.answer()
 
@@ -372,7 +637,7 @@ async def cb_admin_panel(client: Client, query: CallbackQuery):
         lines = "\n".join(f"• <code>{aid}</code>" for aid in all_admins) or "• None"
         text = f"<b>🛡️ Admins (Unlimited Access)</b>\n\n{lines}"
         await query.message.edit_text(
-            text, reply_markup=admin_panel_markup(), parse_mode=enums.ParseMode.HTML
+            text, reply_markup=admin_panel_markup(mode), parse_mode=enums.ParseMode.HTML
         )
         await query.answer()
 
@@ -503,15 +768,12 @@ async def broadcast_cmd(client: Client, message: Message):
             continue
         total += 1
         try:
-            await message.reply_to_message.copy(chat_id=int(uid))
+            await safe_tg_call(
+                lambda u=int(uid): message.reply_to_message.copy(chat_id=u),
+                retries=5,
+                label="broadcast_copy",
+            )
             sent += 1
-        except FloodWait as fw:
-            await asyncio.sleep(fw.value + 1)
-            try:
-                await message.reply_to_message.copy(chat_id=int(uid))
-                sent += 1
-            except Exception:
-                failed += 1
         except (UserIsBlocked, InputUserDeactivated):
             failed += 1
         except Exception:
@@ -522,6 +784,8 @@ async def broadcast_cmd(client: Client, message: Message):
                 await bmsg.edit_text(
                     f"**Broadcasting...**\nProcessed: `{total}` | Sent: `{sent}` | Failed: `{failed}`"
                 )
+            except FloodWait as fw:
+                await asyncio.sleep(int(getattr(fw, "value", 5)) + 2)
             except Exception:
                 pass
         await asyncio.sleep(0.05)
@@ -558,11 +822,7 @@ async def save(client: Client, message: Message):
 
     user_id = message.from_user.id
     first_name = message.from_user.first_name or "User"
-
-    try:
-        await db.touch_user(user_id, first_name)
-    except Exception:
-        pass
+    await record_activity(user_id, first_name, is_task=True)
 
     allowed, _, _ = await check_user_access(user_id)
     if not allowed:
@@ -573,27 +833,22 @@ async def save(client: Client, message: Message):
         "https://t.me/+" in message.text or "https://t.me/joinchat/" in message.text
     ) and LOGIN_SYSTEM is False:
         if TechVJUser is None:
-            await client.send_message(
-                message.chat.id, "String Session is not Set", reply_to_message_id=message.id
+            await safe_tg_call(
+                lambda: client.send_message(
+                    message.chat.id, "String Session is not Set", reply_to_message_id=message.id
+                ),
+                label="join_no_user",
             )
             return
         try:
-            await TechVJUser.join_chat(message.text)
-            await client.send_message(
-                message.chat.id, "Chat Joined", reply_to_message_id=message.id
-            )
+            await safe_tg_call(lambda: TechVJUser.join_chat(message.text), label="join_chat")
+            await message.reply_text("Chat Joined")
         except UserAlreadyParticipant:
-            await client.send_message(
-                message.chat.id, "Chat already Joined", reply_to_message_id=message.id
-            )
+            await message.reply_text("Chat already Joined")
         except InviteHashExpired:
-            await client.send_message(
-                message.chat.id, "Invalid Link", reply_to_message_id=message.id
-            )
+            await message.reply_text("Invalid Link")
         except Exception as e:
-            await client.send_message(
-                message.chat.id, f"Error : {e}", reply_to_message_id=message.id
-            )
+            await message.reply_text(f"Error : {e}")
         return
 
     if "https://t.me/" in message.text:
@@ -633,6 +888,7 @@ async def save(client: Client, message: Message):
                     session_string=user_data,
                     api_hash=api_hash,
                     api_id=int(api_id),
+                    sleep_threshold=60,
                 )
                 await acc.connect()
                 connected_temp_client = True
@@ -642,20 +898,25 @@ async def save(client: Client, message: Message):
                 )
         else:
             if TechVJUser is None:
-                await client.send_message(
-                    message.chat.id,
-                    "**String Session is not Set**",
-                    reply_to_message_id=message.id,
+                await safe_tg_call(
+                    lambda: client.send_message(
+                        message.chat.id,
+                        "**String Session is not Set**",
+                        reply_to_message_id=message.id,
+                    ),
+                    label="no_string_session",
                 )
                 return
             acc = TechVJUser
 
+        mode = await get_forward_mode()
         batch_temp.IS_BATCH[user_id] = False
         await send_log(
             client,
             f"<b>📥 Batch Task Started</b>\n"
-            f"• <b>User ID:</b> <code>{user_id}</code>\n"
-            f"• <b>Chat ID:</b> <code>{message.chat.id}</code>\n"
+            f"• <b>User:</b> <code>{user_id}</code> ({html.escape(first_name)})\n"
+            f"• <b>Destination:</b> {_fmt_chat(message.chat)}\n"
+            f"• <b>Mode:</b> <code>{mode}</code>\n"
             f"• <b>Range:</b> <code>{fromID} - {toID}</code>",
         )
         try:
@@ -668,67 +929,115 @@ async def save(client: Client, message: Message):
                         break
                     chatid = int("-100" + datas[4])
                     try:
-                        await handle_private(client, acc, message, chatid, msgid)
+                        await handle_private(client, acc, message, chatid, msgid, mode)
                     except Exception as e:
                         print(f"[handle_private /c/ error] {e}")
                         await send_log(
                             client,
                             f"<b>⚠️ Task Error (/c/)</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
                         )
-                        if ERROR_MESSAGE is True:
-                            await client.send_message(
-                                message.chat.id, f"Error: {e}", reply_to_message_id=message.id
-                            )
+                        if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
+                            try:
+                                await safe_tg_call(
+                                    lambda: client.send_message(
+                                        message.chat.id,
+                                        f"Error: {e}",
+                                        reply_to_message_id=message.id,
+                                    ),
+                                    label="err_c",
+                                )
+                            except Exception:
+                                pass
 
                 elif "https://t.me/b/" in message.text:
                     if len(datas) < 5:
                         break
                     username = datas[4]
                     try:
-                        await handle_private(client, acc, message, username, msgid)
+                        await handle_private(client, acc, message, username, msgid, mode)
                     except Exception as e:
                         print(f"[handle_private /b/ error] {e}")
                         await send_log(
                             client,
                             f"<b>⚠️ Task Error (/b/)</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
                         )
-                        if ERROR_MESSAGE is True:
-                            await client.send_message(
-                                message.chat.id, f"Error: {e}", reply_to_message_id=message.id
-                            )
+                        if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
+                            try:
+                                await safe_tg_call(
+                                    lambda: client.send_message(
+                                        message.chat.id,
+                                        f"Error: {e}",
+                                        reply_to_message_id=message.id,
+                                    ),
+                                    label="err_b",
+                                )
+                            except Exception:
+                                pass
 
                 else:
                     if len(datas) < 4:
                         break
                     username = datas[3]
+                    t0 = time.monotonic()
                     try:
-                        msg = await client.get_messages(username, msgid)
+                        msg = await safe_tg_call(
+                            lambda: client.get_messages(username, msgid), label="get_pub_msg"
+                        )
                     except UsernameNotOccupied:
-                        await client.send_message(
-                            message.chat.id,
-                            "The username is not occupied by anyone",
-                            reply_to_message_id=message.id,
+                        await safe_tg_call(
+                            lambda: client.send_message(
+                                message.chat.id,
+                                "The username is not occupied by anyone",
+                                reply_to_message_id=message.id,
+                            ),
+                            label="user_not_occupied",
                         )
                         return
+                    if not msg or msg.empty:
+                        continue
+                    mtype, fname, fsize = _extract_media_meta(msg)
                     try:
-                        await client.copy_message(
-                            message.chat.id, msg.chat.id, msg.id, reply_to_message_id=message.id
+                        await safe_tg_call(
+                            lambda: client.copy_message(
+                                message.chat.id,
+                                msg.chat.id,
+                                msg.id,
+                                reply_to_message_id=message.id,
+                            ),
+                            label="copy_pub_msg",
+                        )
+                        await send_log(
+                            client,
+                            f"<b>✅ Forwarded (Public)</b>\n"
+                            f"• <b>User:</b> <code>{user_id}</code>\n"
+                            f"• <b>From:</b> {_fmt_chat(msg.chat or username)} (msg <code>{msgid}</code>)\n"
+                            f"• <b>To:</b> {_fmt_chat(message.chat)}\n"
+                            f"• <b>Mode:</b> <code>{mode}</code>\n"
+                            f"• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n"
+                            f"• <b>Size:</b> <code>{_human_size(fsize)}</code>\n"
+                            f"• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
                         )
                     except Exception:
                         try:
-                            await handle_private(client, acc, message, username, msgid)
+                            await handle_private(client, acc, message, username, msgid, mode)
                         except Exception as e:
                             print(f"[public fallback error] {e}")
                             await send_log(
                                 client,
                                 f"<b>⚠️ Task Error (public)</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
                             )
-                            if ERROR_MESSAGE is True:
-                                await client.send_message(
-                                    message.chat.id,
-                                    f"Error: {e}",
-                                    reply_to_message_id=message.id,
-                                )
+                            if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
+                                try:
+                                    await safe_tg_call(
+                                        lambda: client.send_message(
+                                            message.chat.id,
+                                            f"Error: {e}",
+                                            reply_to_message_id=message.id,
+                                        ),
+                                        label="err_pub",
+                                    )
+                                except Exception:
+                                    pass
 
                 if WAITING_TIME and int(WAITING_TIME) > 0:
                     await asyncio.sleep(int(WAITING_TIME))
@@ -741,41 +1050,100 @@ async def save(client: Client, message: Message):
             batch_temp.IS_BATCH[user_id] = True
 
 
-async def handle_private(client: Client, acc, message: Message, chatid, msgid: int):
+async def handle_private(
+    client: Client, acc, message: Message, chatid, msgid: int, mode: str = "user"
+):
     if not message.from_user:
         return
     user_id = message.from_user.id
-    msg: Message = await acc.get_messages(chatid, msgid)
+    t0 = time.monotonic()
+
+    msg: Message = await safe_tg_call(
+        lambda: acc.get_messages(chatid, msgid), label="get_priv_msg"
+    )
     if not msg or msg.empty:
         return
     msg_type = get_message_type(msg)
     if not msg_type:
         return
 
+    mtype, fname, fsize = _extract_media_meta(msg)
+    src_label = _fmt_chat(msg.chat or chatid)
+    dst_label = _fmt_chat(message.chat)
     chat = message.chat.id
     reply_id = message.id
 
     if batch_temp.IS_BATCH.get(user_id):
         return
 
+    if mode == "bot_anon" and message.chat.type in (
+        enums.ChatType.GROUP,
+        enums.ChatType.SUPERGROUP,
+        enums.ChatType.CHANNEL,
+    ):
+        try:
+            await safe_tg_call(
+                lambda: client.copy_message(
+                    chat,
+                    msg.chat.id if msg.chat else chatid,
+                    msg.id,
+                    reply_to_message_id=reply_id,
+                ),
+                label="anon_copy",
+            )
+            await send_log(
+                client,
+                f"<b>✅ Forwarded (bot_anon)</b>\n"
+                f"• <b>User:</b> <code>{user_id}</code>\n"
+                f"• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n"
+                f"• <b>To:</b> {dst_label}\n"
+                f"• <b>Type/File:</b> <code>{mtype}</code> — <code>{html.escape(fname)}</code>\n"
+                f"• <b>Size:</b> <code>{_human_size(fsize)}</code>\n"
+                f"• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+            )
+            return
+        except Exception:
+            pass
+
     if msg_type == "Text":
         try:
             safe_text = html.escape(msg.text or "")
-            await client.send_message(
-                chat,
-                safe_text,
-                reply_to_message_id=reply_id,
-                parse_mode=enums.ParseMode.HTML,
+            await safe_tg_call(
+                lambda: client.send_message(
+                    chat,
+                    safe_text,
+                    reply_to_message_id=reply_id,
+                    parse_mode=enums.ParseMode.HTML,
+                ),
+                label="send_text",
+            )
+            await send_log(
+                client,
+                f"<b>✅ Sent Text</b>\n"
+                f"• <b>User:</b> <code>{user_id}</code>\n"
+                f"• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n"
+                f"• <b>To:</b> {dst_label}\n"
+                f"• <b>Size:</b> <code>{_human_size(fsize)}</code>",
             )
         except Exception as e:
             print(f"[send text error] {e}")
-            if ERROR_MESSAGE is True:
-                await client.send_message(
-                    message.chat.id,
-                    f"Error: {html.escape(str(e))}",
-                    reply_to_message_id=message.id,
-                    parse_mode=enums.ParseMode.HTML,
-                )
+            await send_log(
+                client,
+                f"<b>⚠️ Text Failed</b>\n• <b>User:</b> <code>{user_id}</code>\n• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+            )
+            if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
+                try:
+                    await safe_tg_call(
+                        lambda: client.send_message(
+                            message.chat.id,
+                            f"Error: {html.escape(str(e))}",
+                            reply_to_message_id=message.id,
+                            parse_mode=enums.ParseMode.HTML,
+                        ),
+                        label="err_text",
+                    )
+                except Exception:
+                    pass
         return
 
     file = None
@@ -785,24 +1153,44 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
     ul_state = {"last_time": None, "last_bytes": 0, "speed": 0.0}
 
     try:
-        smsg = await client.send_message(
-            message.chat.id,
-            "**Downloading**\n`[□□□□□□□□□□]` **0.0%**",
-            reply_to_message_id=message.id,
+        smsg = await safe_tg_call(
+            lambda: client.send_message(
+                message.chat.id,
+                f"**Downloading** `{fname}` (`{_human_size(fsize)}`)\n`[□□□□□□□□□□]` **0.0%**",
+                reply_to_message_id=message.id,
+            ),
+            label="dl_status",
         )
         try:
-            file = await acc.download_media(
-                msg, progress=progress, progress_args=(smsg, "Downloading", dl_state)
+            file = await safe_tg_call(
+                lambda: acc.download_media(
+                    msg, progress=progress, progress_args=(smsg, "Downloading", dl_state)
+                ),
+                label="download_media",
             )
         except Exception as e:
             print(f"[download_media error] {e}")
-            if ERROR_MESSAGE is True:
-                await client.send_message(
-                    message.chat.id,
-                    f"Download Error: {html.escape(str(e))}",
-                    reply_to_message_id=message.id,
-                    parse_mode=enums.ParseMode.HTML,
-                )
+            await send_log(
+                client,
+                f"<b>❌ Download Failed</b>\n"
+                f"• <b>User:</b> <code>{user_id}</code>\n"
+                f"• <b>From:</b> {src_label} → <b>To:</b> {dst_label}\n"
+                f"• <b>File:</b> <code>{html.escape(fname)}</code> (<code>{_human_size(fsize)}</code>)\n"
+                f"• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+            )
+            if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
+                try:
+                    await safe_tg_call(
+                        lambda: client.send_message(
+                            message.chat.id,
+                            f"Download Error: {html.escape(str(e))}",
+                            reply_to_message_id=message.id,
+                            parse_mode=enums.ParseMode.HTML,
+                        ),
+                        label="err_dl",
+                    )
+                except Exception:
+                    pass
             return
 
         if not file or batch_temp.IS_BATCH.get(user_id):
@@ -815,13 +1203,14 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
 
         caption = html.escape(msg.caption) if msg.caption else None
 
-        if msg_type == "Document":
-            try:
+        async def _upload():
+            nonlocal ph_path
+            if msg_type == "Document":
                 if msg.document and msg.document.thumbs:
-                    ph_path = await acc.download_media(msg.document.thumbs[0].file_id)
-            except Exception:
-                ph_path = None
-            try:
+                    try:
+                        ph_path = await acc.download_media(msg.document.thumbs[0].file_id)
+                    except Exception:
+                        ph_path = None
                 await client.send_document(
                     chat,
                     file,
@@ -832,23 +1221,12 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-            except Exception as e:
-                print(f"[send_document error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-
-        elif msg_type == "Video":
-            try:
+            elif msg_type == "Video":
                 if msg.video and msg.video.thumbs:
-                    ph_path = await acc.download_media(msg.video.thumbs[0].file_id)
-            except Exception:
-                ph_path = None
-            try:
+                    try:
+                        ph_path = await acc.download_media(msg.video.thumbs[0].file_id)
+                    except Exception:
+                        ph_path = None
                 await client.send_video(
                     chat,
                     file,
@@ -862,18 +1240,7 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-            except Exception as e:
-                print(f"[send_video error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-
-        elif msg_type == "Animation":
-            try:
+            elif msg_type == "Animation":
                 await client.send_animation(
                     chat,
                     file,
@@ -881,35 +1248,9 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                 )
-            except Exception as e:
-                print(f"[send_animation error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-
-        elif msg_type == "Sticker":
-            try:
-                await client.send_sticker(
-                    chat,
-                    file,
-                    reply_to_message_id=reply_id,
-                )
-            except Exception as e:
-                print(f"[send_sticker error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-
-        elif msg_type == "Voice":
-            try:
+            elif msg_type == "Sticker":
+                await client.send_sticker(chat, file, reply_to_message_id=reply_id)
+            elif msg_type == "Voice":
                 await client.send_voice(
                     chat,
                     file,
@@ -919,23 +1260,12 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-            except Exception as e:
-                print(f"[send_voice error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-
-        elif msg_type == "Audio":
-            try:
+            elif msg_type == "Audio":
                 if msg.audio and msg.audio.thumbs:
-                    ph_path = await acc.download_media(msg.audio.thumbs[0].file_id)
-            except Exception:
-                ph_path = None
-            try:
+                    try:
+                        ph_path = await acc.download_media(msg.audio.thumbs[0].file_id)
+                    except Exception:
+                        ph_path = None
                 await client.send_audio(
                     chat,
                     file,
@@ -946,18 +1276,7 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     progress=progress,
                     progress_args=(smsg, "Uploading", ul_state),
                 )
-            except Exception as e:
-                print(f"[send_audio error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
-                    )
-
-        elif msg_type == "Photo":
-            try:
+            elif msg_type == "Photo":
                 await client.send_photo(
                     chat,
                     file,
@@ -965,15 +1284,43 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
                     reply_to_message_id=reply_id,
                     parse_mode=enums.ParseMode.HTML,
                 )
-            except Exception as e:
-                print(f"[send_photo error] {e}")
-                if ERROR_MESSAGE is True:
-                    await client.send_message(
-                        message.chat.id,
-                        f"Upload Error: {html.escape(str(e))}",
-                        reply_to_message_id=message.id,
-                        parse_mode=enums.ParseMode.HTML,
+
+        try:
+            await safe_tg_call(_upload, retries=6, label=f"upload_{msg_type.lower()}")
+            await send_log(
+                client,
+                f"<b>✅ Forwarded ({mode})</b>\n"
+                f"• <b>User:</b> <code>{user_id}</code>\n"
+                f"• <b>From:</b> {src_label} (msg <code>{msgid}</code>)\n"
+                f"• <b>To:</b> {dst_label}\n"
+                f"• <b>Type:</b> <code>{mtype}</code>\n"
+                f"• <b>File:</b> <code>{html.escape(fname)}</code>\n"
+                f"• <b>Size:</b> <code>{_human_size(fsize)}</code>\n"
+                f"• <b>Elapsed:</b> <code>{time.monotonic() - t0:.2f}s</code>",
+            )
+        except Exception as e:
+            print(f"[upload {msg_type.lower()} error] {e}")
+            await send_log(
+                client,
+                f"<b>❌ Upload Failed ({mode})</b>\n"
+                f"• <b>User:</b> <code>{user_id}</code>\n"
+                f"• <b>From:</b> {src_label} → <b>To:</b> {dst_label}\n"
+                f"• <b>File:</b> <code>{html.escape(fname)}</code> (<code>{_human_size(fsize)}</code>)\n"
+                f"• <b>Error:</b> <code>{html.escape(str(e))}</code>",
+            )
+            if ERROR_MESSAGE is True and not isinstance(e, FloodWait):
+                try:
+                    await safe_tg_call(
+                        lambda: client.send_message(
+                            message.chat.id,
+                            f"Upload Error: {html.escape(str(e))}",
+                            reply_to_message_id=message.id,
+                            parse_mode=enums.ParseMode.HTML,
+                        ),
+                        label="err_ul",
                     )
+                except Exception:
+                    pass
     finally:
         _safe_remove(file)
         _safe_remove(ph_path)
