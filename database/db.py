@@ -35,9 +35,9 @@ class Database:
         self.admins = self.db.admins
         self.settings = self.db.settings
 
-    def new_user(self, id, name):
+    def new_user(self, id, name, username=None):
         now = datetime.now(timezone.utc)
-        return dict(
+        doc = dict(
             id=int(id),
             name=name,
             session=None,
@@ -48,17 +48,24 @@ class Database:
             events=1,
             tasks=0,
         )
+        if username:
+            doc["username"] = str(username).lstrip("@").lower()
+        return doc
 
-    async def add_user(self, id, name):
-        user = self.new_user(id, name)
+    async def add_user(self, id, name, username=None):
+        user = self.new_user(id, name, username=username)
         await self.col.insert_one(user)
 
-    async def touch_user(self, id, name="User"):
+    async def touch_user(self, id, name="User", username=None):
         now = datetime.now(timezone.utc)
+        update_set = {"name": name, "last_active": now}
+        if username is not None:
+            cleaned = str(username).lstrip("@").lower()
+            update_set["username"] = cleaned if cleaned else None
         await self.col.update_one(
             {"id": int(id)},
             {
-                "$set": {"name": name, "last_active": now},
+                "$set": update_set,
                 "$setOnInsert": {"id": int(id), "joined_at": now, "events": 0, "tasks": 0},
             },
             upsert=True,
@@ -108,6 +115,61 @@ class Database:
             "inactive": inactive,
             "one_time": one_time,
         }
+
+    async def get_subscribed_users_list(self, limit: int = 60) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        subs = []
+        cursor = self.subs.find({"expires_at": {"$gt": now}}).sort("expires_at", 1)
+        async for s in cursor:
+            uid = s.get("user_id")
+            if uid is None:
+                continue
+            user = await self.col.find_one({"id": int(uid)})
+            exp = s["expires_at"]
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            subs.append(
+                {
+                    "id": int(uid),
+                    "name": (user.get("name") if user else None) or "User",
+                    "username": user.get("username") if user else None,
+                    "expires_at": exp,
+                    "last_active": user.get("last_active") if user else None,
+                }
+            )
+            if len(subs) >= limit:
+                break
+        return subs
+
+    async def search_users(self, query: str, limit: int = 15) -> list[dict]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_clean = q.lstrip("@")
+        conds = []
+        if q_clean.isdigit():
+            conds.append({"id": int(q_clean)})
+        conds.append({"name": {"$regex": q_clean, "$options": "i"}})
+        conds.append({"username": {"$regex": q_clean, "$options": "i"}})
+
+        results = []
+        cursor = self.col.find({"$or": conds}).sort("last_active", -1).limit(limit)
+        async for u in cursor:
+            uid = u.get("id")
+            if uid is None:
+                continue
+            exp = await self.get_subscription(int(uid))
+            results.append(
+                {
+                    "id": int(uid),
+                    "name": u.get("name") or "User",
+                    "username": u.get("username"),
+                    "last_active": u.get("last_active"),
+                    "events": int(u.get("events", 0) or 0),
+                    "expires_at": exp,
+                }
+            )
+        return results
 
     async def get_all_users(self):
         return self.col.find({})
